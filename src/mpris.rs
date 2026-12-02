@@ -1,0 +1,240 @@
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+use gtk::{
+    gio,
+    glib::{self, Variant, variant::ObjectPath},
+    prelude::*,
+};
+
+use crate::{APP_ID, Player, audio::Mode};
+
+const ROOT: &str = "org.mpris.MediaPlayer2";
+const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const PATH: &str = "/org/mpris/MediaPlayer2";
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+const DO_NOT_QUEUE: u32 = 4;
+
+type Properties = BTreeMap<&'static str, Variant>;
+
+pub struct Service {
+    connection: gio::DBusConnection,
+    registrations: Vec<gio::RegistrationId>,
+    name: String,
+    last_properties: RefCell<Properties>,
+}
+
+impl Service {
+    pub fn register(
+        connection: gio::DBusConnection,
+        window: &gtk::ApplicationWindow,
+        player: &Rc<Player>,
+    ) -> Result<Self, glib::Error> {
+        let node = gio::DBusNodeInfo::for_xml(include_str!("mpris.xml"))?;
+        let root_interface = node.lookup_interface(ROOT).expect("MPRIS root interface");
+        let player_interface = node
+            .lookup_interface(PLAYER)
+            .expect("MPRIS player interface");
+
+        let window = window.downgrade();
+        let root = connection
+            .register_object(PATH, &root_interface)
+            .method_call(move |_, _, _, _, method, _, call| {
+                if method == "Raise" {
+                    if let Some(window) = window.upgrade() {
+                        window.present();
+                    }
+                    call.return_value(None);
+                } else {
+                    unsupported(call);
+                }
+            })
+            .property(|_, _, _, _, name| match name {
+                "CanRaise" => true.to_variant(),
+                "CanQuit" | "HasTrackList" => false.to_variant(),
+                "Identity" => "Plain Music".to_variant(),
+                "DesktopEntry" => APP_ID.to_variant(),
+                "SupportedUriSchemes" | "SupportedMimeTypes" => Vec::<String>::new().to_variant(),
+                _ => unreachable!("Properties are validated by D-Bus introspection"),
+            })
+            .build()?;
+
+        let weak = Rc::downgrade(player);
+        let playback = connection
+            .register_object(PATH, &player_interface)
+            .method_call({
+                let weak = weak.clone();
+                move |_, _, _, _, method, _, call| {
+                    let Some(player) = weak.upgrade() else {
+                        unsupported(call);
+                        return;
+                    };
+                    match method {
+                        "Play" => player.play(),
+                        "Pause" => player.pause(),
+                        "PlayPause" => player.toggle(),
+                        "Stop" => player.stop(),
+                        "Next" | "Previous" | "Seek" | "SetPosition" => {}
+                        _ => {
+                            unsupported(call);
+                            return;
+                        }
+                    }
+                    call.return_value(None);
+                }
+            })
+            .property({
+                let weak = weak.clone();
+                move |_, _, _, _, name| {
+                    let player = weak.upgrade();
+                    match name {
+                        "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
+                        "Position" => player.as_ref().map_or(0, |p| position(p)).to_variant(),
+                        "CanGoNext" | "CanGoPrevious" | "CanSeek" => false.to_variant(),
+                        "CanControl" => player.is_some().to_variant(),
+                        name => {
+                            let mut properties = properties(player.as_deref());
+                            properties.remove(name).expect("MPRIS player property")
+                        }
+                    }
+                }
+            })
+            .set_property(move |_, _, _, _, name, value| {
+                let (Some(player), Some(value)) = (weak.upgrade(), value.get::<f64>()) else {
+                    return false;
+                };
+                match name {
+                    "Volume" => player.set_volume(value),
+                    "Rate" if value == 0.0 => {
+                        player.pause();
+                        true
+                    }
+                    "Rate" => value == 1.0,
+                    _ => false,
+                }
+            })
+            .build();
+
+        let playback = match playback {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = connection.unregister_object(root);
+                return Err(error);
+            }
+        };
+        let name = format!("{ROOT}.{APP_ID}");
+        let registration = connection.call_sync(
+            Some(BUS),
+            BUS_PATH,
+            BUS,
+            "RequestName",
+            Some(&(&name, DO_NOT_QUEUE).to_variant()),
+            Some(glib::VariantTy::new("(u)").expect("valid D-Bus result signature")),
+            gio::DBusCallFlags::NONE,
+            1_000,
+            gio::Cancellable::NONE,
+        );
+        let owned = registration.and_then(|result| match result.get::<(u32,)>() {
+            Some((1 | 4,)) => Ok(()),
+            _ => Err(glib::Error::new(
+                gio::IOErrorEnum::Exists,
+                "The MPRIS bus name is already in use.",
+            )),
+        });
+        if let Err(error) = owned {
+            let _ = connection.unregister_object(root);
+            let _ = connection.unregister_object(playback);
+            return Err(error);
+        }
+        Ok(Self {
+            connection,
+            registrations: vec![root, playback],
+            name,
+            last_properties: RefCell::new(properties(Some(player))),
+        })
+    }
+
+    pub fn update(&self, player: &Player) {
+        let properties = properties(Some(player));
+        let changed: Properties = properties
+            .iter()
+            .filter(|(name, value)| self.last_properties.borrow().get(*name) != Some(*value))
+            .map(|(name, value)| (*name, value.clone()))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        self.last_properties.replace(properties);
+        let _ = self.connection.emit_signal(
+            None,
+            PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            Some(&(PLAYER, changed, Vec::<String>::new()).to_variant()),
+        );
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        for id in std::mem::take(&mut self.registrations) {
+            let _ = self.connection.unregister_object(id);
+        }
+        if !self.connection.is_closed() {
+            let _ = self.connection.call_sync(
+                Some(BUS),
+                BUS_PATH,
+                BUS,
+                "ReleaseName",
+                Some(&(&self.name,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                250,
+                gio::Cancellable::NONE,
+            );
+        }
+    }
+}
+
+fn unsupported(call: gio::DBusMethodInvocation) {
+    call.return_dbus_error(
+        "org.freedesktop.DBus.Error.NotSupported",
+        "This action is unavailable. Use the file picker to select audio.",
+    );
+}
+
+fn properties(player: Option<&Player>) -> Properties {
+    let mut metadata = Properties::new();
+    if let Some(player) = player {
+        let state = player.state.borrow();
+        if state.track.is_some() {
+            let id = ObjectPath::try_from(format!("{PATH}/Track/{}", state.track_number))
+                .expect("generated MPRIS track path");
+            metadata.insert("mpris:trackid", id.to_variant());
+            metadata.insert("xesam:title", player.track_name.text().to_variant());
+        }
+    }
+    let status = match player.and_then(Player::mode) {
+        Some(Mode::Playing) => "Playing",
+        Some(Mode::Paused) => "Paused",
+        _ => "Stopped",
+    };
+    let has_track = !metadata.is_empty();
+    BTreeMap::from([
+        ("PlaybackStatus", status.to_variant()),
+        ("Metadata", metadata.to_variant()),
+        ("Volume", player.map_or(1.0, Player::volume).to_variant()),
+        ("CanPlay", has_track.to_variant()),
+        ("CanPause", has_track.to_variant()),
+    ])
+}
+
+fn position(player: &Player) -> i64 {
+    let state = player.state.borrow();
+    state
+        .session
+        .as_ref()
+        .filter(|session| session.mode() != Mode::Stopping)
+        .and_then(crate::audio::Session::elapsed_ms)
+        .map_or(0, |ms| ms.saturating_mul(1_000).min(i64::MAX as u64) as i64)
+}

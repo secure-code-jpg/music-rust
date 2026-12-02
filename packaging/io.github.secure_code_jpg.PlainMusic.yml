@@ -1,0 +1,116 @@
+id: io.github.secure_code_jpg.PlainMusic
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: plain-music
+finish-args:
+  - --no-inherit-permissions
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+build-options:
+  cflags: -g0
+  strip: true
+  env:
+    CARGO_HOME: /run/build/plain-music/.cargo
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/aclocal
+  - /share/man
+  - '*.a'
+  - '*.la'
+modules:
+  - name: glib
+    buildsystem: meson
+    config-opts:
+      - -Dintrospection=disabled
+      - -Dsysprof=disabled
+      - -Dtests=false
+    post-install:
+      - install -Dm644 ../COPYING /app/share/licenses/glib/COPYING
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz
+        sha256: edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd
+  - name: pango
+    buildsystem: meson
+    config-opts:
+      - -Dintrospection=disabled
+      - -Dbuild-testsuite=false
+      - -Dbuild-examples=false
+    post-install:
+      - install -Dm644 ../COPYING /app/share/licenses/pango/COPYING
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz
+        sha256: 342385b6ca3b7c73455d7c80a13b7dbe4489e00bc3bd4c5bd6ed4dce421e374a
+  - name: gtk4
+    buildsystem: meson
+    config-opts:
+      - -Dx11-backend=false
+      - -Dwayland-backend=true
+      - -Dintrospection=disabled
+      - -Dmedia-gstreamer=disabled
+      - -Dprint-cups=disabled
+      - -Dbuild-demos=false
+      - -Dbuild-examples=false
+      - -Dbuild-tests=false
+      - -Dbuild-testsuite=false
+    post-install:
+      - install -Dm644 ../COPYING /app/share/licenses/gtk4/COPYING
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/gtk/4.24/gtk-4.24.2.tar.xz
+        sha256: 05561abc25d1b1400136bf79ab68830cb4b053d1922ae97e551b3f19755bf3cb
+  - name: plain-music
+    buildsystem: simple
+    build-commands:
+      - |
+        set -eu
+        for component in cargo rustc rust-std; do
+          "toolchain/$component/install.sh" --prefix="$PWD/.rust" --disable-ldconfig
+          rm -rf -- "toolchain/$component"
+        done
+        export PATH="$PWD/.rust/bin:$PATH"
+        rustc --version
+        cargo build --release --frozen
+      - install -Dm755 target/release/plain-music /app/bin/plain-music
+      - install -Dm644 LICENSE /app/share/licenses/plain-music/LICENSE
+      - cp -R dependency-licenses /app/share/licenses/plain-music/
+      - install -Dm644 packaging/io.github.secure_code_jpg.PlainMusic.desktop /app/share/applications/io.github.secure_code_jpg.PlainMusic.desktop
+      - install -Dm644 packaging/io.github.secure_code_jpg.PlainMusic.metainfo.xml /app/share/metainfo/io.github.secure_code_jpg.PlainMusic.metainfo.xml
+      - install -Dm644 packaging/io.github.secure_code_jpg.PlainMusic.png /app/share/icons/hicolor/128x128/apps/io.github.secure_code_jpg.PlainMusic.png
+    sources:
+      - type: dir
+        path: source
+      - type: archive
+        only-arches: [x86_64]
+        url: https://static.rust-lang.org/dist/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638
+        dest: toolchain/cargo
+      - type: archive
+        only-arches: [x86_64]
+        url: https://static.rust-lang.org/dist/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e
+        dest: toolchain/rustc
+      - type: archive
+        only-arches: [x86_64]
+        url: https://static.rust-lang.org/dist/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: 27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1
+        dest: toolchain/rust-std
+      - type: archive
+        only-arches: [aarch64]
+        url: https://static.rust-lang.org/dist/cargo-1.100.1-aarch64-unknown-linux-gnu.tar.xz
+        sha256: c1996df187de68a3b637a211424ad17988c78eed483199067333081f38989ee9
+        dest: toolchain/cargo
+      - type: archive
+        only-arches: [aarch64]
+        url: https://static.rust-lang.org/dist/rustc-1.100.1-aarch64-unknown-linux-gnu.tar.xz
+        sha256: 1c195c642704e29d908f784e4df6b3fd90bc792f8ac8a1b222b1dfa36c8f9e40
+        dest: toolchain/rustc
+      - type: archive
+        only-arches: [aarch64]
+        url: https://static.rust-lang.org/dist/rust-std-1.100.1-aarch64-unknown-linux-gnu.tar.xz
+        sha256: 0d3133492cb063e54073458f05dc59d7ec05a944f6942f47854b6aef74b6ec26
+        dest: toolchain/rust-std
