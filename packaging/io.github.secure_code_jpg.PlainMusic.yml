@@ -68,11 +68,11 @@ modules:
     build-commands:
       - |
         set -eu
-        for component in cargo rustc rust-std; do
-          "toolchain/$component/install.sh" --prefix="$PWD/.rust" --disable-ldconfig
-          rm -rf -- "toolchain/$component"
-        done
-        export PATH="$PWD/.rust/bin:$PATH"
+        # Use the unpacked compiler directly to avoid copying the SDK during the build.
+        rustc_root="$PWD/toolchain/rustc/rustc"
+        export PATH="$PWD/toolchain/cargo/cargo/bin:$rustc_root/bin:$PATH"
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        mv "toolchain/rust-std/rust-std-$host/lib/rustlib/$host/lib" "$rustc_root/lib/rustlib/$host/"
         rustc --version
         cargo build --release --frozen
       - install -Dm755 target/release/plain-music /app/bin/plain-music

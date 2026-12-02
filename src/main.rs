@@ -5,6 +5,7 @@ mod mpris;
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -20,12 +21,19 @@ use audio::{Mode, Session};
 
 const APP_ID: &str = "io.github.secure_code_jpg.PlainMusic";
 
+enum PendingPlayback {
+    Advance(Option<Mode>),
+    Replay,
+}
+
 #[derive(Default)]
 struct State {
     track: Option<PathBuf>,
     track_number: u64,
-    next_track: Option<PathBuf>,
+    queue: VecDeque<PathBuf>,
+    pending: Option<PendingPlayback>,
     session: Option<Session>,
+    duration_ms: Option<u64>,
     chooser: Option<gio::Cancellable>,
 }
 
@@ -35,20 +43,25 @@ struct Player {
     volume: Arc<AtomicU16>,
     track_name: gtk::Label,
     status: gtk::Label,
+    timeline: gtk::Scale,
     play: gtk::Button,
     stop: gtk::Button,
+    next_action: gio::SimpleAction,
 }
 
 impl Player {
-    fn start(self: &Rc<Self>, path: PathBuf) {
+    fn start(self: &Rc<Self>, path: PathBuf, mode: Option<Mode>) {
         self.track_name.set_text(&display_name(&path));
-        let session = Session::start(path.clone(), Arc::clone(&self.volume));
         let mut state = self.state.borrow_mut();
-        if state.track.as_ref() != Some(&path) {
-            state.track_number = state.track_number.wrapping_add(1);
-        }
-        state.track = Some(path);
-        match session {
+        state.track_number = state.track_number.wrapping_add(1);
+        state.track = Some(path.clone());
+        state.duration_ms = None;
+        let Some(mode) = mode else {
+            drop(state);
+            self.idle("Stopped");
+            return;
+        };
+        match Session::start(path, Arc::clone(&self.volume), mode) {
             Ok(session) => state.session = Some(session),
             Err(_) => {
                 drop(state);
@@ -68,17 +81,63 @@ impl Player {
         });
     }
 
-    fn select(self: &Rc<Self>, path: PathBuf) {
+    fn select(self: &Rc<Self>, paths: VecDeque<PathBuf>) {
+        if paths.is_empty() {
+            self.status
+                .set_text("Choose audio files stored on this device.");
+            return;
+        }
+        self.state.borrow_mut().queue = paths;
+        self.advance(Some(Mode::Playing));
+    }
+
+    fn can_go_next(&self) -> bool {
+        !self.state.borrow().queue.is_empty()
+    }
+
+    fn can_seek(&self) -> bool {
+        self.state.borrow().session.as_ref().is_some_and(|session| {
+            session.mode() != Mode::Stopping
+                && !session.is_finished()
+                && session.duration_ms().is_some()
+        })
+    }
+
+    fn seek_to(&self, ms: u64) {
+        if let Some(session) = &self.state.borrow().session {
+            session.seek(ms);
+        }
+    }
+
+    fn seek_relative(&self, ms: i64) {
+        if let Some(session) = &self.state.borrow().session {
+            session.seek_relative(ms);
+        }
+    }
+
+    fn next(self: &Rc<Self>) {
+        let mode = match &self.state.borrow().pending {
+            Some(PendingPlayback::Advance(mode)) => *mode,
+            Some(PendingPlayback::Replay) => Some(Mode::Playing),
+            None => self.mode().filter(|mode| *mode != Mode::Stopping),
+        };
+        self.advance(mode);
+    }
+
+    fn advance(self: &Rc<Self>, mode: Option<Mode>) {
         let mut state = self.state.borrow_mut();
+        if state.queue.is_empty() {
+            return;
+        }
         if let Some(session) = &state.session {
             session.set_mode(Mode::Stopping);
-            state.next_track = Some(path);
+            state.pending = Some(PendingPlayback::Advance(mode));
             drop(state);
             self.refresh();
             self.notify_mpris();
-        } else {
+        } else if let Some(path) = state.queue.pop_front() {
             drop(state);
-            self.start(path);
+            self.start(path, mode);
         }
     }
 
@@ -104,7 +163,7 @@ impl Player {
         filters.append(&filter);
         filters.append(&all_files);
         let chooser = gtk::FileDialog::builder()
-            .title("Open audio file")
+            .title("Open audio files")
             .modal(true)
             .accept_label("Open")
             .filters(&filters)
@@ -113,18 +172,17 @@ impl Player {
         let cancellable = gio::Cancellable::new();
         self.state.borrow_mut().chooser = Some(cancellable.clone());
         let player = Rc::downgrade(self);
-        chooser.open(Some(window), Some(&cancellable), move |result| {
+        chooser.open_multiple(Some(window), Some(&cancellable), move |result| {
             if let Some(player) = player.upgrade() {
                 player.state.borrow_mut().chooser = None;
                 match result {
-                    Ok(file) => {
-                        if let Some(path) = file.path() {
-                            player.select(path);
-                        } else {
-                            player
-                                .status
-                                .set_text("Choose an audio file stored on this device.");
-                        }
+                    Ok(files) => {
+                        let paths = (0..files.n_items())
+                            .filter_map(|index| {
+                                files.item(index)?.downcast::<gio::File>().ok()?.path()
+                            })
+                            .collect();
+                        player.select(paths);
                     }
                     Err(error) if error.matches(gtk::DialogError::Failed) => {
                         player.status.set_text("Could not open the file picker.");
@@ -148,8 +206,10 @@ impl Player {
         let mut state = self.state.borrow_mut();
         if let Some(session) = &state.session {
             if session.is_finished() || session.mode() == Mode::Stopping {
-                if state.next_track.is_none() {
-                    state.next_track = state.track.clone();
+                match &mut state.pending {
+                    Some(PendingPlayback::Advance(mode)) => *mode = Some(Mode::Playing),
+                    Some(PendingPlayback::Replay) => {}
+                    None => state.pending = Some(PendingPlayback::Replay),
                 }
             } else {
                 session.set_mode(Mode::Playing);
@@ -159,7 +219,7 @@ impl Player {
             self.notify_mpris();
         } else if let Some(path) = state.track.clone() {
             drop(state);
-            self.start(path);
+            self.start(path, Some(Mode::Playing));
         }
     }
 
@@ -184,7 +244,7 @@ impl Player {
         if let Some(session) = &state.session {
             session.set_mode(Mode::Stopping);
         }
-        state.next_track = None;
+        state.pending = None;
         drop(state);
         self.refresh();
         self.notify_mpris();
@@ -216,10 +276,22 @@ impl Player {
             let session = state.session.take().unwrap();
             let stopped = session.mode() == Mode::Stopping;
             let result = session.finish();
-            let next_track = state.next_track.take();
+            let next_track = match state.pending.take() {
+                Some(PendingPlayback::Advance(mode)) => {
+                    state.queue.pop_front().map(|path| (path, mode))
+                }
+                Some(PendingPlayback::Replay) => {
+                    state.track.clone().map(|path| (path, Some(Mode::Playing)))
+                }
+                None if !stopped && result.is_ok() => state
+                    .queue
+                    .pop_front()
+                    .map(|path| (path, Some(Mode::Playing))),
+                None => None,
+            };
             drop(state);
-            if let Some(path) = next_track {
-                self.start(path);
+            if let Some((path, mode)) = next_track {
+                self.start(path, mode);
             } else {
                 self.idle(if stopped {
                     "Stopped"
@@ -229,17 +301,35 @@ impl Player {
             }
             glib::ControlFlow::Break
         } else {
+            let duration = state.session.as_ref().and_then(Session::duration_ms);
+            let seeked = state.session.as_ref().and_then(Session::take_seeked);
+            let duration_changed = state.duration_ms != duration;
+            state.duration_ms = duration;
             drop(state);
             self.refresh();
+            if duration_changed {
+                self.notify_mpris();
+            }
+            if let Some(ms) = seeked
+                && let Some(service) = self.mpris.borrow().as_ref()
+            {
+                service.seeked(ms);
+            }
             glib::ControlFlow::Continue
         }
     }
 
     fn idle(&self, text: &str) {
-        self.status.set_text(text);
+        let state = self.state.borrow();
+        self.status
+            .set_text(&status_with_queue(text.into(), state.queue.len()));
         self.play.set_label("Play");
-        self.play.set_sensitive(self.state.borrow().track.is_some());
+        self.play.set_sensitive(state.track.is_some());
         self.stop.set_sensitive(false);
+        self.timeline.set_sensitive(false);
+        self.timeline.set_value(0.0);
+        self.next_action.set_enabled(!state.queue.is_empty());
+        drop(state);
         self.notify_mpris();
     }
 
@@ -250,13 +340,21 @@ impl Player {
         };
         let mode = session.mode();
         let elapsed = session.elapsed_ms();
+        let playback_time = |ms| {
+            let position = timestamp(ms);
+            match state.duration_ms {
+                Some(duration) => format!("{position} / {}", timestamp(duration)),
+                None => position,
+            }
+        };
         let label = match (mode, elapsed) {
             (Mode::Stopping, _) => "Stopping…".into(),
-            (Mode::Paused, Some(ms)) => format!("Paused · {}", timestamp(ms)),
+            (Mode::Paused, Some(ms)) => format!("Paused · {}", playback_time(ms)),
             (Mode::Paused, None) => "Paused".into(),
-            (Mode::Playing, Some(ms)) => format!("Playing · {}", timestamp(ms)),
+            (Mode::Playing, Some(ms)) => format!("Playing · {}", playback_time(ms)),
             (Mode::Playing, None) => "Opening…".into(),
         };
+        let label = status_with_queue(label, state.queue.len());
         if self.status.text() != label {
             self.status.set_text(&label);
         }
@@ -267,7 +365,21 @@ impl Player {
         });
         self.play.set_sensitive(mode != Mode::Stopping);
         self.stop.set_sensitive(mode != Mode::Stopping);
+        self.timeline
+            .set_range(0.0, state.duration_ms.unwrap_or(1) as f64);
+        self.timeline.set_value(elapsed.unwrap_or_default() as f64);
+        self.timeline
+            .set_sensitive(state.duration_ms.is_some() && mode != Mode::Stopping);
+        self.next_action.set_enabled(!state.queue.is_empty());
     }
+}
+
+fn status_with_queue(mut status: String, queued: usize) -> String {
+    if queued != 0 {
+        use std::fmt::Write;
+        let _ = write!(status, " · {queued} queued");
+    }
+    status
 }
 
 fn display_name(path: &Path) -> String {
@@ -308,18 +420,27 @@ fn build_ui(app: &gtk::Application) {
         .css_classes(["title-2"])
         .build();
     let status = gtk::Label::builder()
-        .label("Open an audio file to begin")
+        .label("Open audio files to begin")
         .xalign(0.0)
         .wrap(true)
         .css_classes(["dim-label"])
         .build();
+    let timeline = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
+    timeline.set_draw_value(false);
+    timeline.set_increments(10_000.0, 60_000.0);
+    timeline.update_property(&[gtk::accessible::Property::Label("Playback position")]);
+    timeline.set_tooltip_text(Some(
+        "Seek through the track. Left and Right move by ten seconds.",
+    ));
     let open = gtk::Button::with_mnemonic("_Open…");
     let play = gtk::Button::with_label("Play");
     let stop = gtk::Button::with_label("Stop");
+    let next = gtk::Button::with_label("Next");
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     controls.append(&open);
     controls.append(&play);
     controls.append(&stop);
+    controls.append(&next);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_top(20);
@@ -329,6 +450,7 @@ fn build_ui(app: &gtk::Application) {
     controls.set_margin_top(8);
     content.append(&track_name);
     content.append(&status);
+    content.append(&timeline);
     content.append(&controls);
     window.set_child(Some(&content));
 
@@ -338,10 +460,12 @@ fn build_ui(app: &gtk::Application) {
         volume: Arc::new(AtomicU16::new(audio::UNITY_GAIN)),
         track_name,
         status,
+        timeline,
         play,
         stop,
+        next_action: gio::SimpleAction::new("next", None),
     });
-    player.idle("Open an audio file to begin");
+    player.idle("Open audio files to begin");
     if let Some(connection) = app.dbus_connection() {
         match mpris::Service::register(connection, &window, &player) {
             Ok(service) => player.mpris.replace(Some(service)),
@@ -364,6 +488,42 @@ fn build_ui(app: &gtk::Application) {
     window.add_action(&open_action);
     app.set_accels_for_action("win.open", &["<Control>o"]);
     open.set_action_name(Some("win.open"));
+    player.next_action.connect_activate({
+        let player = Rc::downgrade(&player);
+        move |_, _| {
+            if let Some(player) = player.upgrade() {
+                player.next();
+            }
+        }
+    });
+    window.add_action(&player.next_action);
+    app.set_accels_for_action("win.next", &["<Control>Right"]);
+    next.set_action_name(Some("win.next"));
+    player.timeline.connect_change_value({
+        let player = Rc::downgrade(&player);
+        move |_, _, position| {
+            if let Some(player) = player.upgrade()
+                && position.is_finite()
+            {
+                player.seek_to(position.round() as u64);
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    for (name, key, offset) in [
+        ("seek-back", "Left", -10_000),
+        ("seek-forward", "Right", 10_000),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let player = Rc::downgrade(&player);
+        action.connect_activate(move |_, _| {
+            if let Some(player) = player.upgrade() {
+                player.seek_relative(offset);
+            }
+        });
+        window.add_action(&action);
+        app.set_accels_for_action(&format!("win.{name}"), &[key]);
+    }
     player.play.connect_clicked({
         let player = Rc::downgrade(&player);
         move |_| {

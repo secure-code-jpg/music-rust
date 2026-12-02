@@ -2,14 +2,15 @@
 <component type="desktop-application">
   <id>io.github.secure_code_jpg.PlainMusic</id>
   <name>Plain Music</name>
-  <summary>Play one local audio file at a time</summary>
+  <summary>Queue and play local audio files</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <description>
-    <p>Plain Music is a small Wayland player for MP3, FLAC, Ogg Vorbis, and WAV files on KDE Plasma. Open a file with the system picker and use Plasma’s media keys to control playback.</p>
+    <p>Plain Music is a small Wayland player for MP3, FLAC, Ogg Vorbis, and WAV files on KDE Plasma. Select one or more files to play them in sequence. Use Plasma’s media keys to control playback and skip tracks, or use the timeline to seek within a track.</p>
   </description>
   <launchable type="desktop-id">io.github.secure_code_jpg.PlainMusic.desktop</launchable>
   <releases>
+    <release version="0.2.2" date="2026-12-02"/>
     <release version="0.2.1" date="2026-12-02"/>
     <release version="0.2.0" date="2026-12-02"/>
   </releases>

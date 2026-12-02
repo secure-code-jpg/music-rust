@@ -64,7 +64,7 @@ impl Service {
             .register_object(PATH, &player_interface)
             .method_call({
                 let weak = weak.clone();
-                move |_, _, _, _, method, _, call| {
+                move |_, _, _, _, method, parameters, call| {
                     let Some(player) = weak.upgrade() else {
                         unsupported(call);
                         return;
@@ -74,7 +74,27 @@ impl Service {
                         "Pause" => player.pause(),
                         "PlayPause" => player.toggle(),
                         "Stop" => player.stop(),
-                        "Next" | "Previous" | "Seek" | "SetPosition" => {}
+                        "Next" => player.next(),
+                        "Seek" => {
+                            if let Some((offset,)) = parameters.get::<(i64,)>() {
+                                player.seek_relative(offset / 1_000);
+                            }
+                        }
+                        "SetPosition" => {
+                            if let Some((id, position)) = parameters.get::<(ObjectPath, i64)>() {
+                                let state = player.state.borrow();
+                                if position >= 0
+                                    && id == track_path(state.track_number)
+                                    && let Some(session) = &state.session
+                                    && session
+                                        .duration_ms()
+                                        .is_some_and(|ms| position <= micros(ms))
+                                {
+                                    session.seek(position as u64 / 1_000);
+                                }
+                            }
+                        }
+                        "Previous" => {}
                         _ => {
                             unsupported(call);
                             return;
@@ -90,7 +110,7 @@ impl Service {
                     match name {
                         "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
                         "Position" => player.as_ref().map_or(0, |p| position(p)).to_variant(),
-                        "CanGoNext" | "CanGoPrevious" | "CanSeek" => false.to_variant(),
+                        "CanGoPrevious" => false.to_variant(),
                         "CanControl" => player.is_some().to_variant(),
                         name => {
                             let mut properties = properties(player.as_deref());
@@ -173,6 +193,16 @@ impl Service {
             Some(&(PLAYER, changed, Vec::<String>::new()).to_variant()),
         );
     }
+
+    pub fn seeked(&self, ms: u64) {
+        let _ = self.connection.emit_signal(
+            None,
+            PATH,
+            PLAYER,
+            "Seeked",
+            Some(&(micros(ms),).to_variant()),
+        );
+    }
 }
 
 impl Drop for Service {
@@ -208,10 +238,11 @@ fn properties(player: Option<&Player>) -> Properties {
     if let Some(player) = player {
         let state = player.state.borrow();
         if state.track.is_some() {
-            let id = ObjectPath::try_from(format!("{PATH}/Track/{}", state.track_number))
-                .expect("generated MPRIS track path");
-            metadata.insert("mpris:trackid", id.to_variant());
+            metadata.insert("mpris:trackid", track_path(state.track_number).to_variant());
             metadata.insert("xesam:title", player.track_name.text().to_variant());
+            if let Some(duration) = state.duration_ms {
+                metadata.insert("mpris:length", micros(duration).to_variant());
+            }
         }
     }
     let status = match player.and_then(Player::mode) {
@@ -226,6 +257,11 @@ fn properties(player: Option<&Player>) -> Properties {
         ("Volume", player.map_or(1.0, Player::volume).to_variant()),
         ("CanPlay", has_track.to_variant()),
         ("CanPause", has_track.to_variant()),
+        (
+            "CanGoNext",
+            player.is_some_and(Player::can_go_next).to_variant(),
+        ),
+        ("CanSeek", player.is_some_and(Player::can_seek).to_variant()),
     ])
 }
 
@@ -236,5 +272,13 @@ fn position(player: &Player) -> i64 {
         .as_ref()
         .filter(|session| session.mode() != Mode::Stopping)
         .and_then(crate::audio::Session::elapsed_ms)
-        .map_or(0, |ms| ms.saturating_mul(1_000).min(i64::MAX as u64) as i64)
+        .map_or(0, micros)
+}
+
+fn track_path(number: u64) -> ObjectPath {
+    ObjectPath::try_from(format!("{PATH}/Track/{number}")).expect("generated MPRIS track path")
+}
+
+fn micros(ms: u64) -> i64 {
+    ms.saturating_mul(1_000).min(i64::MAX as u64) as i64
 }
