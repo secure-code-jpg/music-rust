@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod decoder_protocol;
 mod mpris;
 
 use std::{

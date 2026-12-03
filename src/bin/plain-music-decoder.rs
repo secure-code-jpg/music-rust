@@ -1,0 +1,308 @@
+#![forbid(unsafe_code)]
+
+#[path = "../decoder_protocol.rs"]
+mod protocol;
+
+use std::{
+    collections::hash_map::RandomState,
+    error::Error as StdError,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::fd::AsRawFd,
+    process::ExitCode,
+};
+
+use protocol::{
+    FRAME_HEADER_SIZE, HELLO, MAX_DURATION_MS, MAX_PACKET_FRAMES, NEXT, OPEN, SEEK, UNKNOWN_MS,
+    supported_signal,
+};
+use rustix::process::{
+    DumpableBehavior, Resource, Rlimit, Signal, getppid, getrlimit, set_dumpable_behavior,
+    set_parent_process_death_signal, setrlimit,
+};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, apply_filter_all_threads,
+};
+use symphonia::{
+    core::{
+        codecs::{CodecParameters, audio::AudioDecoderOptions},
+        common::Limit,
+        errors::Error,
+        formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
+        io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions},
+        meta::MetadataOptions,
+    },
+    default::{get_codecs, get_probe},
+};
+
+const MAX_PACKET_BYTES: usize = 1024 * 1024;
+const MAX_BAD_PACKETS: usize = 32;
+const MAX_ADDRESS_SPACE: u64 = 256 * 1024 * 1024;
+
+struct TrackFile {
+    file: File,
+    length: u64,
+}
+
+impl Read for TrackFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for TrackFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl MediaSource for TrackFile {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.length)
+    }
+}
+
+fn main() -> ExitCode {
+    if run().is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run() -> Result<(), Box<dyn StdError>> {
+    // The launcher attaches the validated read-only audio descriptor as fd 2.
+    // Cache its size before sandboxing, so decoding needs no path or stat calls.
+    let parent = getppid();
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    if parent.is_none() || getppid() != parent {
+        return Err("The player is no longer running.".into());
+    }
+    let file = File::from(rustix::io::dup(io::stderr())?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err("A regular audio file is required.".into());
+    }
+    let track_file = TrackFile {
+        file,
+        length: metadata.len(),
+    };
+
+    let mut requests = io::stdin().lock();
+    let mut responses = File::from(rustix::io::dup(io::stdout())?);
+    // Seed Rust's thread-local hash state before glibc's first getrandom
+    // call can set up its vDSO mapping. No audio has been read at this point.
+    std::hint::black_box(RandomState::new());
+    restrict(track_file.file.as_raw_fd(), responses.as_raw_fd())?;
+
+    let mut request = [0; 1];
+    if requests.read(&mut request)? == 0 {
+        return Ok(());
+    }
+    if request[0] != OPEN {
+        return Err("Expected an open request.".into());
+    }
+
+    let source = MediaSourceStream::new(Box::new(track_file), MediaSourceStreamOptions::default());
+    let metadata = MetadataOptions::default()
+        .limit_visual_bytes(Limit::Maximum(0))
+        .limit_tag_bytes(Limit::Maximum(4096));
+    let mut format = get_probe().probe(&Hint::new(), source, FormatOptions::default(), metadata)?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or("No audio track was found.")?;
+    let track_id = track.id;
+    let time_base = track.time_base;
+    let start_time = time_base.and_then(|base| base.calc_time(track.start_ts));
+    let duration = time_base
+        .zip(track.duration)
+        .and_then(|(base, duration)| base.calc_duration(duration))
+        .and_then(|time| u64::try_from(time.as_millis()).ok())
+        .filter(|&ms| start_time.is_some() && (1..=MAX_DURATION_MS).contains(&ms));
+    let Some(CodecParameters::Audio(params)) = &track.codec_params else {
+        return Err("Unsupported audio track.".into());
+    };
+    if params
+        .sample_rate
+        .is_some_and(|rate| !supported_signal(rate, 1))
+        || params
+            .channels
+            .as_ref()
+            .is_some_and(|channels| !(1..=2).contains(&channels.count()))
+        || params
+            .max_frames_per_packet
+            .is_some_and(|frames| frames > MAX_PACKET_FRAMES as u64)
+    {
+        return Err("Unsupported audio stream parameters.".into());
+    }
+    let mut decoder = get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default())?;
+
+    responses.write_all(&HELLO)?;
+    responses.write_all(&duration.unwrap_or(UNKNOWN_MS).to_le_bytes())?;
+    responses.flush()?;
+    let mut samples = Vec::<i16>::new();
+    while requests.read(&mut request)? != 0 {
+        match request[0] {
+            SEEK => {
+                let mut position = [0; 8];
+                requests.read_exact(&mut position)?;
+                let position = u64::from_le_bytes(position);
+                let actual = duration.filter(|&length| position < length).and_then(|_| {
+                    let (base, start) = time_base.zip(start_time)?;
+                    let timestamp =
+                        base.calc_timestamp(start.checked_add_millis(position as i64)?)?;
+                    let seeked = format
+                        .seek(
+                            SeekMode::Coarse,
+                            SeekTo::Timestamp {
+                                ts: timestamp,
+                                track_id,
+                            },
+                        )
+                        .ok()?;
+                    let actual = base.calc_time(seeked.actual_ts)?.as_millis() - start.as_millis();
+                    u64::try_from(actual.max(0)).ok()
+                });
+                if actual.is_some() {
+                    decoder.reset();
+                }
+                responses.write_all(&actual.unwrap_or(UNKNOWN_MS).to_le_bytes())?;
+            }
+            NEXT => {
+                let mut bad_packets = 0;
+                loop {
+                    let Some(packet) = format.next_packet()? else {
+                        responses.write_all(&[0; FRAME_HEADER_SIZE])?;
+                        break;
+                    };
+                    if packet.track_id != track_id {
+                        continue;
+                    }
+                    if packet.data.len() > MAX_PACKET_BYTES {
+                        return Err("Oversized audio packet.".into());
+                    }
+                    let decoded = match decoder.decode(&packet) {
+                        Ok(decoded) => decoded,
+                        Err(Error::DecodeError(_) | Error::IoError(_))
+                            if bad_packets < MAX_BAD_PACKETS =>
+                        {
+                            bad_packets += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let rate = decoded.spec().rate();
+                    let channels = decoded.spec().channels().count();
+                    let frames = decoded.frames();
+                    if frames == 0 {
+                        continue;
+                    }
+                    if !supported_signal(rate, channels) || frames > MAX_PACKET_FRAMES {
+                        return Err("Unsupported audio stream parameters.".into());
+                    }
+                    let mut header = [0; FRAME_HEADER_SIZE];
+                    header[0..4].copy_from_slice(&rate.to_le_bytes());
+                    header[4..8].copy_from_slice(&(channels as u32).to_le_bytes());
+                    header[8..12].copy_from_slice(&(frames as u32).to_le_bytes());
+                    samples.clear();
+                    decoded.copy_to_vec_interleaved(&mut samples);
+                    responses.write_all(&header)?;
+                    responses.write_all(bytemuck::cast_slice(&samples))?;
+                    break;
+                }
+            }
+            _ => return Err("Unknown request.".into()),
+        }
+        responses.flush()?;
+    }
+    Ok(())
+}
+
+fn restrict(media_fd: i32, response_fd: i32) -> Result<(), Box<dyn StdError>> {
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    let existing = getrlimit(Resource::As);
+    let limit = existing
+        .current
+        .unwrap_or(MAX_ADDRESS_SPACE)
+        .min(MAX_ADDRESS_SPACE);
+    setrlimit(
+        Resource::As,
+        Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        },
+    )?;
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )?;
+
+    let on_fd = |fd| {
+        SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            fd,
+        )?])
+    };
+    let no_exec = || {
+        SeccompCondition::new(
+            2,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(libc::PROT_EXEC as u64),
+            0,
+        )
+    };
+    let map_flags = (libc::MAP_ANONYMOUS | libc::MAP_PRIVATE) as u64;
+    let map_mask = map_flags | libc::MAP_SHARED as u64;
+    let rules = [
+        (libc::SYS_read, vec![on_fd(0)?, on_fd(media_fd as u64)?]),
+        (libc::SYS_write, vec![on_fd(response_fd as u64)?]),
+        (libc::SYS_lseek, vec![on_fd(media_fd as u64)?]),
+        (
+            libc::SYS_close,
+            vec![on_fd(media_fd as u64)?, on_fd(response_fd as u64)?],
+        ),
+        (libc::SYS_getrandom, vec![]),
+        (libc::SYS_brk, vec![]),
+        (
+            libc::SYS_mmap,
+            vec![SeccompRule::new(vec![
+                no_exec()?,
+                SeccompCondition::new(
+                    3,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(map_mask),
+                    map_flags,
+                )?,
+            ])?],
+        ),
+        (
+            libc::SYS_mprotect,
+            vec![SeccompRule::new(vec![no_exec()?])?],
+        ),
+        (libc::SYS_mremap, vec![]),
+        (libc::SYS_munmap, vec![]),
+        (libc::SYS_madvise, vec![]),
+        (libc::SYS_rt_sigreturn, vec![]),
+        (libc::SYS_exit, vec![]),
+        (libc::SYS_exit_group, vec![]),
+    ];
+    let filter: BpfProgram = SeccompFilter::new(
+        rules.into_iter().collect(),
+        SeccompAction::KillProcess,
+        SeccompAction::Allow,
+        std::env::consts::ARCH.try_into()?,
+    )?
+    .try_into()?;
+    apply_filter_all_threads(&filter)?;
+    Ok(())
+}

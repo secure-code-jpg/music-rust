@@ -10,6 +10,7 @@
   </description>
   <launchable type="desktop-id">io.github.secure_code_jpg.PlainMusic.desktop</launchable>
   <releases>
+    <release version="0.2.4" date="2026-12-03"/>
     <release version="0.2.3" date="2026-12-03"/>
     <release version="0.2.2" date="2026-12-02"/>
     <release version="0.2.1" date="2026-12-02"/>

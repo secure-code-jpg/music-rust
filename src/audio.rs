@@ -1,3 +1,4 @@
+mod decoder;
 mod output;
 
 use std::{
@@ -11,24 +12,12 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+use decoder::{Decoder, Frame};
 use output::Output;
 use rustix::fs::{FileType, Mode as FileMode, OFlags, fstat};
-use symphonia::{
-    core::{
-        codecs::{CodecParameters, audio::AudioDecoderOptions},
-        common::Limit,
-        errors::Error,
-        formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
-        io::{MediaSourceStream, MediaSourceStreamOptions},
-        meta::MetadataOptions,
-    },
-    default::{get_codecs, get_probe},
-};
 
-const MAX_PACKET_FRAMES: usize = 65_536;
-const MAX_PACKET_BYTES: usize = 1024 * 1024;
-const MAX_BAD_PACKETS: usize = 32;
-const UNKNOWN_MS: u64 = u64::MAX;
+use crate::decoder_protocol::UNKNOWN_MS;
+
 pub const UNITY_GAIN: u16 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,89 +156,32 @@ fn open_track(path: &Path) -> Result<File, &'static str> {
     .map_err(|_| "Could not open this file.")
 }
 
-fn supported_signal(rate: u32, channels: usize) -> bool {
-    (8_000..=192_000).contains(&rate) && (1..=2).contains(&channels)
-}
-
 fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
     if !control.wait_for_playback_or_seek() {
         return Ok(());
     }
 
-    let source = MediaSourceStream::new(
-        Box::new(open_track(path)?),
-        MediaSourceStreamOptions::default(),
-    );
-    let metadata = MetadataOptions::default()
-        .limit_visual_bytes(Limit::Maximum(0))
-        .limit_tag_bytes(Limit::Maximum(4096));
-    let mut format = get_probe()
-        .probe(&Hint::new(), source, FormatOptions::default(), metadata)
-        .map_err(|_| "Unsupported or unreadable audio file.")?;
-    let track = format
-        .default_track(TrackType::Audio)
-        .ok_or("No supported audio track was found.")?;
-    let track_id = track.id;
-    let time_base = track.time_base;
-    let start_time = time_base.and_then(|base| base.calc_time(track.start_ts));
-    let duration = time_base
-        .zip(track.duration)
-        .and_then(|(base, duration)| base.calc_duration(duration))
-        .and_then(|time| u64::try_from(time.as_millis()).ok())
-        .filter(|&ms| ms > 0 && ms <= i64::MAX as u64 / 1_000);
-    let Some(CodecParameters::Audio(params)) = &track.codec_params else {
-        return Err("No supported audio track was found.");
+    let Some((mut decoder, duration)) = Decoder::open(open_track(path)?, control)? else {
+        return Ok(());
     };
-    if params
-        .sample_rate
-        .is_some_and(|rate| !supported_signal(rate, 1))
-        || params
-            .channels
-            .as_ref()
-            .is_some_and(|channels| !(1..=2).contains(&channels.count()))
-        || params
-            .max_frames_per_packet
-            .is_some_and(|frames| frames > MAX_PACKET_FRAMES as u64)
-    {
-        return Err("Choose mono or stereo audio at 8–192 kHz.");
-    }
-    let mut decoder = get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|_| "Unsupported audio codec.")?;
-    if let Some(duration) = duration.filter(|_| start_time.is_some()) {
-        control.duration_ms.store(duration, Ordering::Relaxed);
-    }
+    control.duration_ms.store(duration, Ordering::Relaxed);
 
     let mut output: Option<(Output, u32, usize)> = None;
     let mut samples = Vec::<i16>::new();
     let mut frames_written = 0u64;
     let mut position_base = 0u64;
-    let mut bad_packets = 0;
     'playback: loop {
         if control.mode() == Mode::Stopping {
             return Ok(());
         }
         if let Some(position) = known_ms(control.seek_ms.swap(UNKNOWN_MS, Ordering::Relaxed)) {
-            let actual = time_base.zip(start_time).and_then(|(base, start)| {
-                let timestamp = base.calc_timestamp(start.checked_add_millis(position as i64)?)?;
-                let seeked = format
-                    .seek(
-                        SeekMode::Coarse,
-                        SeekTo::Timestamp {
-                            ts: timestamp,
-                            track_id,
-                        },
-                    )
-                    .ok()?;
-                let actual = base.calc_time(seeked.actual_ts)?.as_millis() - start.as_millis();
-                u64::try_from(actual.max(0)).ok()
-            });
-            if let Some(actual) = actual {
+            let Some(actual) = decoder.seek(position, control)? else {
+                return Ok(());
+            };
+            if actual != UNKNOWN_MS {
                 // Discard the old stream and its buffered PCM. A paused track opens
                 // a fresh stream only when playback resumes.
                 output = None;
-                decoder.reset();
-                bad_packets = 0;
                 frames_written = 0;
                 position_base = actual;
                 control.elapsed_ms.store(actual, Ordering::Relaxed);
@@ -265,10 +197,10 @@ fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
         if !ready || control.seek_pending() {
             continue;
         }
-        let Some(packet) = format
-            .next_packet()
-            .map_err(|_| "Could not read the audio stream.")?
-        else {
+        let Some(frame) = decoder.next(&mut samples, control)? else {
+            return Ok(());
+        };
+        let Frame::Audio { rate, channels } = frame else {
             let Some((sink, _, _)) = &mut output else {
                 return if position_base > 0 {
                     Ok(())
@@ -281,30 +213,6 @@ fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
             }
             continue;
         };
-        if packet.track_id != track_id {
-            continue;
-        }
-        if packet.data.len() > MAX_PACKET_BYTES {
-            return Err("The file contains an oversized audio packet.");
-        }
-        let decoded = match decoder.decode(&packet) {
-            Ok(decoded) => decoded,
-            Err(Error::DecodeError(_) | Error::IoError(_)) if bad_packets < MAX_BAD_PACKETS => {
-                bad_packets += 1;
-                continue;
-            }
-            Err(_) => return Err("Could not decode the audio stream."),
-        };
-        if decoded.frames() == 0 {
-            continue;
-        }
-
-        let rate = decoded.spec().rate();
-        let channels = decoded.spec().channels().count();
-        if !supported_signal(rate, channels) || decoded.frames() > MAX_PACKET_FRAMES {
-            return Err("Unsupported audio stream parameters.");
-        }
-        bad_packets = 0;
         let sink = match &mut output {
             Some((sink, old_rate, old_channels))
                 if (rate, channels) == (*old_rate, *old_channels) =>
@@ -321,8 +229,6 @@ fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
         };
 
         // Decode and send one packet at a time. Check playback state every ~20 ms of PCM.
-        samples.clear();
-        decoded.copy_to_vec_interleaved(&mut samples);
         for chunk in samples.chunks_mut(rate as usize / 50 * channels) {
             let gain = volume.load(Ordering::Relaxed);
             if gain != UNITY_GAIN {

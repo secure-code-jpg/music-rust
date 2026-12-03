@@ -546,12 +546,14 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plain-music"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytemuck",
  "gtk4",
+ "libc",
  "libpulse-binding",
  "rustix",
+ "seccompiler",
  "symphonia",
 ]
 
@@ -608,6 +610,15 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys",
+]
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

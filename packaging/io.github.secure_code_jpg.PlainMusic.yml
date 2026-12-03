@@ -76,6 +76,7 @@ modules:
         rustc --version
         cargo build --release --frozen
       - install -Dm755 target/release/plain-music /app/bin/plain-music
+      - install -Dm755 target/release/plain-music-decoder /app/bin/plain-music-decoder
       - install -Dm644 LICENSE /app/share/licenses/plain-music/LICENSE
       - cp -R dependency-licenses /app/share/licenses/plain-music/
       - install -Dm644 packaging/io.github.secure_code_jpg.PlainMusic.desktop /app/share/applications/io.github.secure_code_jpg.PlainMusic.desktop

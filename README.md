@@ -6,7 +6,7 @@ On KDE Plasma, the media keys and Media Player widget control play, pause, resum
 
 Use the timeline or KDE’s Media Player widget to seek through a track with a known duration. Press Left or Right in Plain Music to move ten seconds at a time.
 
-The application and decoder are written in Rust. GTK provides the interface and PulseAudio handles audio output. Playback streams a packet at a time on a dedicated worker and reuses its PCM buffers.
+The application and decoder are written in Rust. GTK provides the interface and PulseAudio handles audio output. A separate decoder process reads the selected audio file and streams PCM one packet at a time. Before probing the file, the decoder restricts itself to its file and pipe descriptors with Linux seccomp and caps its address space at 256 MiB. The player validates its replies and stops the track if the decoder exits or exceeds a response deadline.
 
 ## Flatpak on Fedora KDE
 
@@ -38,7 +38,7 @@ The manifest targets KDE Platform and SDK 6.11 and bundles checksummed GTK, GLib
 
 ## Native build
 
-Install the GTK 4.24 and PulseAudio development libraries, then run `cargo run --locked --release` in a Wayland session. Playback requires PulseAudio or PipeWire's PulseAudio compatibility service.
+Install the GTK 4.24 and PulseAudio development libraries, then build with `cargo build --locked --release --bins`. Run `./target/release/plain-music` in a Wayland session. Keep `plain-music-decoder` alongside the player executable. Playback requires PulseAudio or PipeWire's PulseAudio compatibility service.
 
 Run `cargo audit` to check the locked Rust dependencies against RustSec. PulseAudio comes from the KDE runtime in the Flatpak, and the manifest pins the bundled interface libraries.
 
