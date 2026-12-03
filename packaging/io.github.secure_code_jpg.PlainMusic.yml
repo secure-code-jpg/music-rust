@@ -59,6 +59,8 @@ modules:
       - -Dbuild-testsuite=false
     post-install:
       - install -Dm644 ../COPYING /app/share/licenses/gtk4/COPYING
+    cleanup:
+      - /bin/gtk4-rendernode-tool
     sources:
       - type: archive
         url: https://download.gnome.org/sources/gtk/4.24/gtk-4.24.2.tar.xz

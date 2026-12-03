@@ -39,6 +39,17 @@ struct Control {
 }
 
 impl Control {
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode: Mutex::new(mode),
+            changed: Condvar::new(),
+            elapsed_ms: AtomicU64::new(UNKNOWN_MS),
+            duration_ms: AtomicU64::new(UNKNOWN_MS),
+            seek_ms: AtomicU64::new(UNKNOWN_MS),
+            seeked_ms: AtomicU64::new(UNKNOWN_MS),
+        }
+    }
+
     fn mode(&self) -> Mode {
         *self.mode.lock().unwrap()
     }
@@ -64,14 +75,7 @@ pub struct Session {
 
 impl Session {
     pub fn start(path: PathBuf, volume: Arc<AtomicU16>, mode: Mode) -> std::io::Result<Self> {
-        let control = Arc::new(Control {
-            mode: Mutex::new(mode),
-            changed: Condvar::new(),
-            elapsed_ms: AtomicU64::new(UNKNOWN_MS),
-            duration_ms: AtomicU64::new(UNKNOWN_MS),
-            seek_ms: AtomicU64::new(UNKNOWN_MS),
-            seeked_ms: AtomicU64::new(UNKNOWN_MS),
-        });
+        let control = Arc::new(Control::new(mode));
         let worker_control = Arc::clone(&control);
         let worker = thread::Builder::new()
             .name("music-playback".into())

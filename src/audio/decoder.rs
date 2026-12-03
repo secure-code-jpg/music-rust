@@ -1,6 +1,7 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
+    os::fd::AsFd,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -56,12 +57,13 @@ impl Decoder {
             responses,
         };
 
-        let flags = fcntl_getfl(&decoder.responses).map_err(|_| DECODE_ERROR)?;
-        fcntl_setfl(&decoder.responses, flags | OFlags::NONBLOCK).map_err(|_| DECODE_ERROR)?;
+        set_nonblocking(&decoder.requests)?;
+        set_nonblocking(&decoder.responses)?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        decoder.send(&[OPEN])?;
         let mut hello = [0; 4];
-        if !decoder.receive(&mut hello, deadline, control)? {
+        if !decoder.send(&[OPEN], deadline, control)?
+            || !decoder.receive(&mut hello, deadline, control)?
+        {
             return Ok(None);
         }
         if hello != HELLO {
@@ -87,9 +89,10 @@ impl Decoder {
         request[0] = SEEK;
         request[1..].copy_from_slice(&position.to_le_bytes());
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        self.send(&request)?;
         let mut reply = [0; 8];
-        if !self.receive(&mut reply, deadline, control)? {
+        if !self.send(&request, deadline, control)?
+            || !self.receive(&mut reply, deadline, control)?
+        {
             return Ok(None);
         }
         let actual = u64::from_le_bytes(reply);
@@ -105,9 +108,10 @@ impl Decoder {
         control: &Control,
     ) -> Result<Option<Frame>, &'static str> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        self.send(&[NEXT])?;
         let mut header = [0; FRAME_HEADER_SIZE];
-        if !self.receive(&mut header, deadline, control)? {
+        if !self.send(&[NEXT], deadline, control)?
+            || !self.receive(&mut header, deadline, control)?
+        {
             return Ok(None);
         }
         if header == [0; FRAME_HEADER_SIZE] {
@@ -127,47 +131,83 @@ impl Decoder {
         Ok(Some(Frame::Audio { rate, channels }))
     }
 
-    fn send(&mut self, message: &[u8]) -> PlaybackResult {
-        // One request at a time, at most nine bytes. A stuck decoder cannot
-        // fill the request pipe because another request needs a full reply.
-        self.requests.write_all(message).map_err(|_| DECODE_ERROR)
+    fn send(
+        &mut self,
+        message: &[u8],
+        deadline: Instant,
+        control: &Control,
+    ) -> Result<bool, &'static str> {
+        // A misbehaving child can return replies without consuming requests.
+        // Bound writes as well as reads so a full pipe cannot block Stop.
+        transfer(
+            &mut self.requests,
+            PollFlags::OUT,
+            message.len(),
+            deadline,
+            control,
+            |pipe, offset| pipe.write(&message[offset..]),
+        )
     }
 
     fn receive(
         &mut self,
-        mut bytes: &mut [u8],
+        bytes: &mut [u8],
         deadline: Instant,
         control: &Control,
     ) -> Result<bool, &'static str> {
-        while !bytes.is_empty() {
-            if control.mode() == Mode::Stopping {
-                return Ok(false);
-            }
-            if Instant::now() >= deadline {
-                return Err(TIMEOUT);
-            }
-            match self.responses.read(bytes) {
-                Ok(0) => return Err(DECODE_ERROR),
-                Ok(count) => bytes = &mut bytes[count..],
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    let mut pipe = [PollFd::new(&self.responses, PollFlags::IN)];
-                    match poll(
-                        &mut pipe,
-                        Some(&Timespec {
-                            tv_sec: 0,
-                            tv_nsec: 20_000_000,
-                        }),
-                    ) {
-                        Ok(_) | Err(Errno::INTR) => {}
-                        Err(_) => return Err(DECODE_ERROR),
-                    }
-                }
-                Err(_) => return Err(DECODE_ERROR),
-            }
-        }
-        Ok(true)
+        transfer(
+            &mut self.responses,
+            PollFlags::IN,
+            bytes.len(),
+            deadline,
+            control,
+            |pipe, offset| pipe.read(&mut bytes[offset..]),
+        )
     }
+}
+
+fn set_nonblocking(pipe: &impl AsFd) -> PlaybackResult {
+    let flags = fcntl_getfl(pipe).map_err(|_| DECODE_ERROR)?;
+    fcntl_setfl(pipe, flags | OFlags::NONBLOCK).map_err(|_| DECODE_ERROR)
+}
+
+fn transfer<T: AsFd>(
+    pipe: &mut T,
+    interest: PollFlags,
+    length: usize,
+    deadline: Instant,
+    control: &Control,
+    mut operation: impl FnMut(&mut T, usize) -> io::Result<usize>,
+) -> Result<bool, &'static str> {
+    let mut offset = 0;
+    while offset < length {
+        if control.mode() == Mode::Stopping {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
+        match operation(pipe, offset) {
+            Ok(0) => return Err(DECODE_ERROR),
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                let mut fds = [PollFd::new(&*pipe, interest)];
+                match poll(
+                    &mut fds,
+                    Some(&Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 20_000_000,
+                    }),
+                ) {
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(_) => return Err(DECODE_ERROR),
+                }
+            }
+            Err(_) => return Err(DECODE_ERROR),
+        }
+    }
+    Ok(true)
 }
 
 impl Drop for Decoder {
@@ -188,5 +228,51 @@ impl Drop for Decoder {
             .spawn(move || {
                 let _ = child.wait();
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_request_pipe_times_out_and_can_be_stopped() {
+        let (_reader, mut writer) = io::pipe().unwrap();
+        set_nonblocking(&writer).unwrap();
+        let buffer = [0; 4096];
+        loop {
+            match writer.write(&buffer) {
+                Ok(n) => assert_eq!(n, buffer.len()),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("Could not fill test pipe: {error}"),
+            }
+        }
+
+        let control = Control::new(Mode::Playing);
+        let result = transfer(
+            &mut writer,
+            PollFlags::OUT,
+            1,
+            Instant::now() + Duration::from_millis(40),
+            &control,
+            |pipe, _| pipe.write(&[NEXT]),
+        );
+        assert_eq!(result, Err(TIMEOUT));
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(30));
+                *control.mode.lock().unwrap() = Mode::Stopping;
+            });
+            let result = transfer(
+                &mut writer,
+                PollFlags::OUT,
+                1,
+                Instant::now() + REQUEST_TIMEOUT,
+                &control,
+                |pipe, _| pipe.write(&[NEXT]),
+            );
+            assert_eq!(result, Ok(false));
+        });
     }
 }

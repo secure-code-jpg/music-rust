@@ -35,6 +35,7 @@ struct State {
     pending: Option<PendingPlayback>,
     session: Option<Session>,
     duration_ms: Option<u64>,
+    last_elapsed_ms: Option<u64>,
     chooser: Option<gio::Cancellable>,
 }
 
@@ -85,6 +86,7 @@ impl Player {
         state.track_number = state.track_number.wrapping_add(1);
         state.track = Some(path.clone());
         state.duration_ms = None;
+        state.last_elapsed_ms = None;
         let Some(mode) = mode else {
             drop(state);
             self.idle("Stopped");
@@ -351,10 +353,28 @@ impl Player {
             let seeked = state.session.as_ref().and_then(Session::take_seeked);
             let duration_changed = state.duration_ms != duration;
             state.duration_ms = duration;
+            let elapsed = state.session.as_ref().and_then(Session::elapsed_ms);
+            let previous_elapsed = std::mem::replace(&mut state.last_elapsed_ms, elapsed);
+            let seconds = |ms: Option<u64>| ms.map(|ms| ms / 1_000);
+            let status = if seconds(elapsed) != seconds(previous_elapsed) {
+                state
+                    .session
+                    .as_ref()
+                    .map(|session| (session.mode(), state.queued()))
+            } else {
+                None
+            };
             drop(state);
-            self.refresh();
             if duration_changed {
+                self.refresh();
                 self.notify_mpris();
+            } else {
+                if let Some((mode, queued)) = status {
+                    self.refresh_status(mode, elapsed, duration, queued);
+                }
+                if duration.is_some() && (elapsed != previous_elapsed || seeked.is_some()) {
+                    self.timeline.set_value(elapsed.unwrap_or_default() as f64);
+                }
             }
             if let Some(ms) = seeked
                 && let Some(service) = self.mpris.borrow().as_ref()
@@ -388,24 +408,7 @@ impl Player {
         };
         let mode = session.mode();
         let elapsed = session.elapsed_ms();
-        let playback_time = |ms| {
-            let position = timestamp(ms);
-            match state.duration_ms {
-                Some(duration) => format!("{position} / {}", timestamp(duration)),
-                None => position,
-            }
-        };
-        let label = match (mode, elapsed) {
-            (Mode::Stopping, _) => "Stopping…".into(),
-            (Mode::Paused, Some(ms)) => format!("Paused · {}", playback_time(ms)),
-            (Mode::Paused, None) => "Paused".into(),
-            (Mode::Playing, Some(ms)) => format!("Playing · {}", playback_time(ms)),
-            (Mode::Playing, None) => "Opening…".into(),
-        };
-        let label = status_with_queue(label, state.queued());
-        if self.status.text() != label {
-            self.status.set_text(&label);
-        }
+        self.refresh_status(mode, elapsed, state.duration_ms, state.queued());
         self.play.set_label(if mode == Mode::Playing {
             "Pause"
         } else {
@@ -421,6 +424,33 @@ impl Player {
         self.next_action.set_enabled(state.next_index().is_some());
         self.previous_action
             .set_enabled(state.previous_index().is_some());
+    }
+
+    fn refresh_status(
+        &self,
+        mode: Mode,
+        elapsed: Option<u64>,
+        duration: Option<u64>,
+        queued: usize,
+    ) {
+        let playback_time = |ms| {
+            let position = timestamp(ms);
+            match duration {
+                Some(duration) => format!("{position} / {}", timestamp(duration)),
+                None => position,
+            }
+        };
+        let label = match (mode, elapsed) {
+            (Mode::Stopping, _) => "Stopping…".into(),
+            (Mode::Paused, Some(ms)) => format!("Paused · {}", playback_time(ms)),
+            (Mode::Paused, None) => "Paused".into(),
+            (Mode::Playing, Some(ms)) => format!("Playing · {}", playback_time(ms)),
+            (Mode::Playing, None) => "Opening…".into(),
+        };
+        let label = status_with_queue(label, queued);
+        if self.status.text() != label {
+            self.status.set_text(&label);
+        }
     }
 }
 
