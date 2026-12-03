@@ -29,16 +29,22 @@ use symphonia::{
         codecs::{CodecParameters, audio::AudioDecoderOptions},
         common::Limit,
         errors::Error,
-        formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
+        formats::{
+            FormatOptions, SeekMode, SeekTo, TrackType,
+            probe::{Hint, Probe, ProbeOptions},
+        },
         io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions},
         meta::MetadataOptions,
     },
-    default::{get_codecs, get_probe},
+    default::{get_codecs, register_enabled_formats},
 };
 
 const MAX_PACKET_BYTES: usize = 1024 * 1024;
 const MAX_BAD_PACKETS: usize = 32;
 const MAX_ADDRESS_SPACE: u64 = 256 * 1024 * 1024;
+const MAX_PROBE_BYTES: u32 = 4 * 1024 * 1024;
+const MAX_LEADING_TAGS: usize = 16;
+const ID3_HEADER_SIZE: u64 = 10;
 
 struct TrackFile {
     file: File,
@@ -65,6 +71,43 @@ impl MediaSource for TrackFile {
     fn byte_len(&self) -> Option<u64> {
         Some(self.length)
     }
+}
+
+fn skip_leading_tags(source: &mut MediaSourceStream<'_>, length: u64) -> io::Result<()> {
+    let mut offset = 0;
+    for _ in 0..MAX_LEADING_TAGS {
+        if length - offset < ID3_HEADER_SIZE {
+            break;
+        }
+        source.seek(SeekFrom::Start(offset))?;
+        let mut header = [0; ID3_HEADER_SIZE as usize];
+        source.read_exact(&mut header)?;
+        if &header[..3] != b"ID3"
+            || header[3..5].contains(&0xff)
+            || header[6..].iter().any(|byte| byte & 0x80 != 0)
+        {
+            break;
+        }
+        // ID3's four size bytes contain seven bits each. Skip the payload
+        // without allocating space for it or parsing its frames.
+        let size = header[6..]
+            .iter()
+            .fold(0u64, |size, byte| (size << 7) | u64::from(*byte));
+        if size > length - offset - ID3_HEADER_SIZE {
+            break;
+        }
+        offset += ID3_HEADER_SIZE + size;
+        if header[3] == 4 && header[5] & 0x10 != 0 && length - offset >= ID3_HEADER_SIZE {
+            source.seek(SeekFrom::Start(offset))?;
+            let mut footer = [0; ID3_HEADER_SIZE as usize];
+            source.read_exact(&mut footer)?;
+            if &footer[..3] == b"3DI" && footer[3..] == header[3..] {
+                offset += ID3_HEADER_SIZE;
+            }
+        }
+    }
+    source.seek(SeekFrom::Start(offset))?;
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -108,11 +151,19 @@ fn run() -> Result<(), Box<dyn StdError>> {
         return Err("Expected an open request.".into());
     }
 
-    let source = MediaSourceStream::new(Box::new(track_file), MediaSourceStreamOptions::default());
+    let length = track_file.length;
+    let mut source =
+        MediaSourceStream::new(Box::new(track_file), MediaSourceStreamOptions::default());
+    skip_leading_tags(&mut source, length)?;
+    let mut probe = Probe::new_with_options(&ProbeOptions {
+        max_probe_depth: MAX_PROBE_BYTES,
+        ..ProbeOptions::default()
+    });
+    register_enabled_formats(&mut probe);
     let metadata = MetadataOptions::default()
         .limit_visual_bytes(Limit::Maximum(0))
         .limit_tag_bytes(Limit::Maximum(4096));
-    let mut format = get_probe().probe(&Hint::new(), source, FormatOptions::default(), metadata)?;
+    let mut format = probe.probe(&Hint::new(), source, FormatOptions::default(), metadata)?;
     let track = format
         .default_track(TrackType::Audio)
         .ok_or("No audio track was found.")?;

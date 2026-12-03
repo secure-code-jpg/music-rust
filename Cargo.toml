@@ -1,6 +1,6 @@
 [package]
 name = "plain-music"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.100.1"
 license = "GPL-3.0-only"
@@ -15,7 +15,7 @@ libc = "0.2.191"
 libpulse-binding = "2.30.1"
 rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
 seccompiler = "0.5.0"
-symphonia = { version = "0.6.1", default-features = false, features = ["flac", "id3v2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [profile.release]
 opt-level = "s"
