@@ -2,7 +2,7 @@
 
 Plain Music is a minimal Wayland music player for KDE Plasma. It plays local MP3, FLAC, Ogg Vorbis, and PCM WAV files with mono or stereo audio at 8–192 kHz. Press Ctrl+O and select one or more files. Playback advances through the selection in the order returned by the file picker.
 
-On KDE Plasma, the media keys and Media Player widget control play, pause, resume, stop, and next track through MPRIS. Ctrl+Right skips to the next track while Plain Music has focus. Stop keeps the remaining queue available. If a track fails, use Next to continue.
+On KDE Plasma, the media keys and Media Player widget control play, pause, resume, stop, and track navigation through MPRIS. Use Previous or Ctrl+Left to go back one song, and Next or Ctrl+Right to go forward. Going back keeps the upcoming songs in the queue. Stop keeps the remaining queue available. If a track fails, use Next to continue.
 
 Use the timeline or KDE’s Media Player widget to seek through a track with a known duration. Press Left or Right in Plain Music to move ten seconds at a time.
 

@@ -94,7 +94,7 @@ impl Service {
                                 }
                             }
                         }
-                        "Previous" => {}
+                        "Previous" => player.previous(),
                         _ => {
                             unsupported(call);
                             return;
@@ -110,7 +110,6 @@ impl Service {
                     match name {
                         "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
                         "Position" => player.as_ref().map_or(0, |p| position(p)).to_variant(),
-                        "CanGoPrevious" => false.to_variant(),
                         "CanControl" => player.is_some().to_variant(),
                         name => {
                             let mut properties = properties(player.as_deref());
@@ -260,6 +259,10 @@ fn properties(player: Option<&Player>) -> Properties {
         (
             "CanGoNext",
             player.is_some_and(Player::can_go_next).to_variant(),
+        ),
+        (
+            "CanGoPrevious",
+            player.is_some_and(Player::can_go_previous).to_variant(),
         ),
         ("CanSeek", player.is_some_and(Player::can_seek).to_variant()),
     ])
