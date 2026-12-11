@@ -4,15 +4,17 @@ mod output;
 use std::{
     fs::File,
     os::fd::AsRawFd,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU16, AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 
 use decoder::{Decoder, Frame};
+use futures_channel::mpsc;
 use output::Output;
 use rustix::fs::{FileType, Mode as FileMode, OFlags, fstat};
 
@@ -36,6 +38,7 @@ struct Control {
     duration_ms: AtomicU64,
     seek_ms: AtomicU64,
     seeked_ms: AtomicU64,
+    result: OnceLock<PlaybackResult>,
 }
 
 impl Control {
@@ -47,6 +50,7 @@ impl Control {
             duration_ms: AtomicU64::new(UNKNOWN_MS),
             seek_ms: AtomicU64::new(UNKNOWN_MS),
             seeked_ms: AtomicU64::new(UNKNOWN_MS),
+            result: OnceLock::new(),
         }
     }
 
@@ -70,17 +74,30 @@ impl Control {
 
 pub struct Session {
     control: Arc<Control>,
-    worker: JoinHandle<PlaybackResult>,
 }
 
 impl Session {
-    pub fn start(path: PathBuf, volume: Arc<AtomicU16>, mode: Mode) -> std::io::Result<Self> {
+    pub fn start(
+        path: PathBuf,
+        volume: Arc<AtomicU16>,
+        mode: Mode,
+    ) -> std::io::Result<(Self, mpsc::Receiver<()>)> {
+        // The single sender has one reserved slot. A pending update covers newer state.
+        let (mut updates, events) = mpsc::channel(0);
         let control = Arc::new(Control::new(mode));
         let worker_control = Arc::clone(&control);
-        let worker = thread::Builder::new()
+        thread::Builder::new()
             .name("music-playback".into())
-            .spawn(move || play(&path, &worker_control, &volume))?;
-        Ok(Self { control, worker })
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    play(&path, &worker_control, &volume, &mut updates)
+                }))
+                .unwrap_or(Err("The audio decoder stopped unexpectedly."));
+                // Playback has dropped its decoder and output before publishing completion.
+                let _ = worker_control.result.set(result);
+                drop(updates);
+            })?;
+        Ok((Self { control }, events))
     }
 
     pub fn mode(&self) -> Mode {
@@ -128,12 +145,14 @@ impl Session {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.worker.is_finished()
+        self.control.result.get().is_some()
     }
 
     pub fn finish(self) -> PlaybackResult {
-        self.worker
-            .join()
+        self.control
+            .result
+            .get()
+            .copied()
             .unwrap_or(Err("The audio decoder stopped unexpectedly."))
     }
 }
@@ -160,7 +179,12 @@ fn open_track(path: &Path) -> Result<File, &'static str> {
     .map_err(|_| "Could not open this file.")
 }
 
-fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
+fn play(
+    path: &Path,
+    control: &Control,
+    volume: &AtomicU16,
+    updates: &mut mpsc::Sender<()>,
+) -> PlaybackResult {
     if !control.wait_for_playback_or_seek() {
         return Ok(());
     }
@@ -169,6 +193,7 @@ fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
         return Ok(());
     };
     control.duration_ms.store(duration, Ordering::Relaxed);
+    let _ = updates.try_send(());
 
     let mut output: Option<(Output, u32, usize)> = None;
     let mut samples = Vec::<i16>::new();
@@ -193,6 +218,7 @@ fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
             } else {
                 control.duration_ms.store(UNKNOWN_MS, Ordering::Relaxed);
             }
+            let _ = updates.try_send(());
         }
         let ready = match &mut output {
             Some((sink, _, _)) => sink.ready(control)?,
@@ -204,7 +230,12 @@ fn play(path: &Path, control: &Control, volume: &AtomicU16) -> PlaybackResult {
         let Some(frame) = decoder.next(&mut samples, control)? else {
             return Ok(());
         };
-        let Frame::Audio { rate, channels } = frame else {
+        let Frame::Audio {
+            rate,
+            channels,
+            samples,
+        } = frame
+        else {
             let Some((sink, _, _)) = &mut output else {
                 return if position_base > 0 {
                     Ok(())

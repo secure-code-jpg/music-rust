@@ -8,6 +8,7 @@ finish-args:
   - --socket=wayland
   - --socket=pulseaudio
   - --device=dri
+  - --env=GSK_RENDERER=cairo
 build-options:
   cflags: -g0
   strip: true

@@ -25,8 +25,12 @@ const TIMEOUT: &str = "The audio decoder stopped responding.";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(super) enum Frame {
-    Audio { rate: u32, channels: usize },
+pub(super) enum Frame<'samples> {
+    Audio {
+        rate: u32,
+        channels: usize,
+        samples: &'samples mut [i16],
+    },
     End,
 }
 
@@ -61,9 +65,7 @@ impl Decoder {
         set_nonblocking(&decoder.responses)?;
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let mut hello = [0; 4];
-        if !decoder.send(&[OPEN], deadline, control)?
-            || !decoder.receive(&mut hello, deadline, control)?
-        {
+        if !decoder.exchange(&[OPEN], &mut hello, deadline, control)? {
             return Ok(None);
         }
         if hello != HELLO {
@@ -90,9 +92,7 @@ impl Decoder {
         request[1..].copy_from_slice(&position.to_le_bytes());
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut reply = [0; 8];
-        if !self.send(&request, deadline, control)?
-            || !self.receive(&mut reply, deadline, control)?
-        {
+        if !self.exchange(&request, &mut reply, deadline, control)? {
             return Ok(None);
         }
         let actual = u64::from_le_bytes(reply);
@@ -102,16 +102,14 @@ impl Decoder {
         Ok(Some(actual))
     }
 
-    pub(super) fn next(
+    pub(super) fn next<'samples>(
         &mut self,
-        samples: &mut Vec<i16>,
+        samples: &'samples mut Vec<i16>,
         control: &Control,
-    ) -> Result<Option<Frame>, &'static str> {
+    ) -> Result<Option<Frame<'samples>>, &'static str> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut header = [0; FRAME_HEADER_SIZE];
-        if !self.send(&[NEXT], deadline, control)?
-            || !self.receive(&mut header, deadline, control)?
-        {
+        if !self.exchange(&[NEXT], &mut header, deadline, control)? {
             return Ok(None);
         }
         if header == [0; FRAME_HEADER_SIZE] {
@@ -124,29 +122,39 @@ impl Decoder {
         if !supported_signal(rate, channels) || !(1..=MAX_PACKET_FRAMES).contains(&frames) {
             return Err(INVALID_RESPONSE);
         }
-        samples.resize(frames * channels, 0);
+        let sample_count = frames * channels;
+        samples.resize(samples.len().max(sample_count), 0);
+        let samples = &mut samples[..sample_count];
         if !self.receive(bytemuck::cast_slice_mut(samples), deadline, control)? {
             return Ok(None);
         }
-        Ok(Some(Frame::Audio { rate, channels }))
+        Ok(Some(Frame::Audio {
+            rate,
+            channels,
+            samples,
+        }))
     }
 
-    fn send(
+    fn exchange(
         &mut self,
         message: &[u8],
+        reply: &mut [u8],
         deadline: Instant,
         control: &Control,
     ) -> Result<bool, &'static str> {
         // A misbehaving child can return replies without consuming requests.
         // Bound writes as well as reads so a full pipe cannot block Stop.
-        transfer(
+        if !transfer(
             &mut self.requests,
             PollFlags::OUT,
             message.len(),
             deadline,
             control,
             |pipe, offset| pipe.write(&message[offset..]),
-        )
+        )? {
+            return Ok(false);
+        }
+        self.receive(reply, deadline, control)
     }
 
     fn receive(
