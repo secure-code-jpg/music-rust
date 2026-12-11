@@ -8,7 +8,7 @@ Use the timeline or DE Media Player widget to seek through a track with a known 
 
 The application and decoder are written in Rust. GTK provides the interface and PulseAudio handles audio output. A separate decoder process reads the selected audio file and streams PCM one packet at a time. Before probing the file, the decoder restricts itself to its file and pipe descriptors with Linux seccomp and caps its address space at 256 MiB. The player validates its replies and stops the track if the decoder exits or exceeds a response deadline.
 
-## Flatpak on Fedora KDE
+## Flatpak 
 
 With Flathub configured, run the following from the directory containing the bundle. Plasma shows Plain Music under Multimedia.
 
