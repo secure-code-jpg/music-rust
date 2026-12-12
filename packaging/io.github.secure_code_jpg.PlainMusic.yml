@@ -10,6 +10,8 @@ finish-args:
   - --device=dri
   - --env=GSK_RENDERER=cairo
 build-options:
+  # Flatpak searches /app/lib for bundled libraries and pkg-config metadata.
+  libdir: /app/lib
   cflags: -g0
   strip: true
   env:
@@ -18,6 +20,8 @@ cleanup:
   - /include
   - /lib/pkgconfig
   - /share/aclocal
+  - /share/bash-completion
+  - /share/pkgconfig
   - /share/man
   - '*.a'
   - '*.la'
@@ -26,10 +30,28 @@ modules:
     buildsystem: meson
     config-opts:
       - -Dintrospection=disabled
+      - -Ddtrace=disabled
+      - -Dsystemtap=disabled
       - -Dsysprof=disabled
       - -Dtests=false
     post-install:
       - install -Dm644 ../COPYING /app/share/licenses/glib/COPYING
+    cleanup:
+      - /bin/gdbus-codegen
+      - /bin/glib-compile-resources
+      - /bin/glib-genmarshal
+      - /bin/glib-gettextize
+      - /bin/glib-mkenums
+      - /bin/gobject-query
+      - /bin/gtester*
+      - /lib/glib-2.0/include
+      - /share/gdb
+      - /share/gettext/its
+      - /share/glib-2.0/codegen
+      - /share/glib-2.0/dtds
+      - /share/glib-2.0/gdb
+      - /share/glib-2.0/gettext
+      - /share/glib-2.0/valgrind
     sources:
       - type: archive
         url: https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz
@@ -37,11 +59,16 @@ modules:
   - name: pango
     buildsystem: meson
     config-opts:
+      - -Dxft=disabled
       - -Dintrospection=disabled
       - -Dbuild-testsuite=false
       - -Dbuild-examples=false
     post-install:
       - install -Dm644 ../COPYING /app/share/licenses/pango/COPYING
+    cleanup:
+      - /bin/pango-list
+      - /bin/pango-segmentation
+      - /bin/pango-view
     sources:
       - type: archive
         url: https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz
@@ -51,6 +78,7 @@ modules:
     config-opts:
       - -Dx11-backend=false
       - -Dwayland-backend=true
+      - -Dvulkan=disabled
       - -Dintrospection=disabled
       - -Dmedia-gstreamer=disabled
       - -Dprint-cups=disabled
@@ -61,7 +89,9 @@ modules:
     post-install:
       - install -Dm644 ../COPYING /app/share/licenses/gtk4/COPYING
     cleanup:
-      - /bin/gtk4-rendernode-tool
+      - /bin/gtk4-*
+      - /share/gettext/its
+      - /share/gtk-4.0/gtk4builder.rng
     sources:
       - type: archive
         url: https://download.gnome.org/sources/gtk/4.24/gtk-4.24.2.tar.xz

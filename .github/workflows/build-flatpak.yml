@@ -1,0 +1,46 @@
+name: Build Plain Music Flatpak
+
+on:
+  push:
+    paths:
+      - .github/workflows/build-flatpak.yml
+      - Cargo.lock
+      - Cargo.toml
+      - LICENSE
+      - packaging/**
+      - src/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out Plain Music
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Flatpak build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            appstream dbus-daemon desktop-file-utils elfutils flatpak flatpak-builder
+
+      - name: Build the x86-64 Flatpak
+        run: |
+          dbus-run-session -- bash -euo pipefail <<'BUILD'
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          ./packaging/build-flatpak.sh
+          BUILD
+
+      - name: Upload the Flatpak
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PlainMusic-flatpak-x86_64
+          path: dist/PlainMusic.flatpak
+          if-no-files-found: error
+          compression-level: 0
