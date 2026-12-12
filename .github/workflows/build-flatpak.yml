@@ -37,6 +37,23 @@ jobs:
           ./packaging/build-flatpak.sh
           BUILD
 
+      - name: Verify the installed Flatpak
+        run: |
+          dbus-run-session -- bash -euo pipefail <<'VERIFY'
+          flatpak install --user --noninteractive --assumeyes --bundle dist/PlainMusic.flatpak
+          flatpak info --user io.github.secure_code_jpg.PlainMusic
+          flatpak run --user --command=sh io.github.secure_code_jpg.PlainMusic -eu -c '
+            for binary in /app/bin/plain-music /app/bin/plain-music-decoder; do
+              test -x "$binary"
+              report=$(ldd -r "$binary" 2>&1) || { printf "%s\n" "$report"; exit 1; }
+              printf "%s\n" "$report"
+              if printf "%s\n" "$report" | grep -E "not found|undefined symbol"; then
+                exit 1
+              fi
+            done
+          '
+          VERIFY
+
       - name: Upload the Flatpak
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
