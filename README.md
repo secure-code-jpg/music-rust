@@ -27,12 +27,32 @@ flatpak run --env=GSK_RENDERER=gl io.github.secure_code_jpg.PlainMusic
 
 ## Build the Flatpak
 
-Install `flatpak`, `flatpak-builder`, the AppStream compose tool, and stable Rust 1.100.1 or newer. Configure the Flathub remote for your user before building.
+### GitHub Actions (x86-64)
+
+Open [Build Plain Music Flatpak](https://github.com/secure-code-jpg/music-rust/actions/workflows/build-flatpak.yml), select **Run workflow**, choose your branch, and start the run. Relevant source pushes also start a build automatically. After the run succeeds, download `PlainMusic-flatpak-x86_64` from its Artifacts section and extract the ZIP to obtain `PlainMusic.flatpak`. GitHub may require you to sign in to download artifacts.
+
+### Local build
+
+Install `flatpak`, `flatpak-builder`, the AppStream compose tool, `dbus-run-session`, and Rust/Cargo 1.100.1 or newer. For example, on Ubuntu 24.04:
 
 ```sh
+sudo apt-get update
+sudo apt-get install -y appstream dbus-daemon desktop-file-utils elfutils flatpak flatpak-builder
+```
+
+With a suitable Rust toolchain installed, from the repository root run:
+
+```sh
+cargo --version
+rustc --version
+dbus-run-session -- sh -eu <<'BUILD'
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 ./packaging/build-flatpak.sh
+BUILD
 flatpak install --user ./dist/PlainMusic.flatpak
 ```
+
+This builds against the Flatpak SDK rather than the host's GTK libraries. The GitHub workflow additionally installs the generated bundle and checks both executables for unresolved shared-library dependencies before uploading it.
 
 The manifest targets KDE Platform and SDK 6.11 and bundles checksummed GTK, GLib, and Pango releases. It pins Rust 1.100.1 for x86-64 and AArch64. The build script vendors the locked crates so Cargo can compile offline inside the build sandbox.
 
