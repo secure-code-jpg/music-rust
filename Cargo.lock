@@ -549,6 +549,7 @@ name = "plain-music"
 version = "0.2.6"
 dependencies = [
  "bytemuck",
+ "futures-channel",
  "gtk4",
  "libc",
  "libpulse-binding",

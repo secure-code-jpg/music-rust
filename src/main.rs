@@ -60,7 +60,7 @@ impl State {
         self.queue.len() - self.queue_index.map_or(0, |index| index + 1)
     }
 
-    fn take_track(&mut self, index: usize) -> PathBuf {
+    fn select_track(&mut self, index: usize) -> PathBuf {
         self.queue_index = Some(index);
         self.queue[index].clone()
     }
@@ -73,6 +73,7 @@ struct Player {
     track_name: gtk::Label,
     status: gtk::Label,
     timeline: gtk::Scale,
+    timeline_timer: RefCell<Option<glib::SourceId>>,
     play: gtk::Button,
     stop: gtk::Button,
     next_action: gio::SimpleAction,
@@ -92,24 +93,49 @@ impl Player {
             self.idle("Stopped");
             return;
         };
-        match Session::start(path, Arc::clone(&self.volume), mode) {
-            Ok(session) => state.session = Some(session),
-            Err(_) => {
-                drop(state);
-                self.idle("Could not start the audio worker.");
-                return;
-            }
-        }
+        let Ok((session, mut events)) = Session::start(path, Arc::clone(&self.volume), mode) else {
+            drop(state);
+            self.idle("Could not start the audio worker.");
+            return;
+        };
+        state.session = Some(session);
         drop(state);
         self.refresh();
-        self.notify_mpris();
+        self.start_timeline_timer();
+
         let player = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(100), move || {
+        glib::MainContext::default().spawn_local(async move {
+            while events.recv().await.is_ok() {
+                let Some(player) = player.upgrade() else {
+                    return;
+                };
+                player.refresh_progress();
+            }
+            if let Some(player) = player.upgrade() {
+                player.finish_session();
+            }
+        });
+    }
+
+    fn start_timeline_timer(self: &Rc<Self>) {
+        if self.mode() != Some(Mode::Playing) || self.timeline_timer.borrow().is_some() {
+            return;
+        }
+        let player = Rc::downgrade(self);
+        let timer = glib::timeout_add_local(Duration::from_millis(100), move || {
             let Some(player) = player.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            player.poll()
+            player.refresh_progress();
+            glib::ControlFlow::Continue
         });
+        self.timeline_timer.replace(Some(timer));
+    }
+
+    fn stop_timeline_timer(&self) {
+        if let Some(timer) = self.timeline_timer.take() {
+            timer.remove();
+        }
     }
 
     fn select(self: &Rc<Self>, paths: Vec<PathBuf>) {
@@ -181,10 +207,10 @@ impl Player {
             session.set_mode(Mode::Stopping);
             state.pending = Some(PendingPlayback::Navigate { index, mode });
             drop(state);
+            self.stop_timeline_timer();
             self.refresh();
-            self.notify_mpris();
         } else {
-            let path = state.take_track(index);
+            let path = state.select_track(index);
             drop(state);
             self.start(path, mode);
         }
@@ -265,7 +291,7 @@ impl Player {
             }
             drop(state);
             self.refresh();
-            self.notify_mpris();
+            self.start_timeline_timer();
         } else if let Some(path) = state.track.clone() {
             drop(state);
             self.start(path, Some(Mode::Playing));
@@ -276,8 +302,8 @@ impl Player {
         if let Some(session) = &self.state.borrow().session {
             session.set_mode(Mode::Paused);
         }
+        self.stop_timeline_timer();
         self.refresh();
-        self.notify_mpris();
     }
 
     fn toggle(self: &Rc<Self>) {
@@ -295,8 +321,8 @@ impl Player {
         }
         state.pending = None;
         drop(state);
+        self.stop_timeline_timer();
         self.refresh();
-        self.notify_mpris();
     }
 
     fn volume(&self) -> f64 {
@@ -319,69 +345,70 @@ impl Player {
         }
     }
 
-    fn poll(self: &Rc<Self>) -> glib::ControlFlow {
+    fn finish_session(self: &Rc<Self>) {
+        self.stop_timeline_timer();
         let mut state = self.state.borrow_mut();
-        if state.session.as_ref().is_some_and(Session::is_finished) {
-            let session = state.session.take().unwrap();
-            let stopped = session.mode() == Mode::Stopping;
-            let result = session.finish();
-            let next_track = match state.pending.take() {
-                Some(PendingPlayback::Navigate { index, mode }) => {
-                    Some((state.take_track(index), mode))
-                }
-                Some(PendingPlayback::Replay) => {
-                    state.track.clone().map(|path| (path, Some(Mode::Playing)))
-                }
-                None if !stopped && result.is_ok() => state
-                    .next_index()
-                    .map(|index| (state.take_track(index), Some(Mode::Playing))),
-                None => None,
-            };
-            drop(state);
-            if let Some((path, mode)) = next_track {
-                self.start(path, mode);
-            } else {
-                self.idle(if stopped {
-                    "Stopped"
-                } else {
-                    result.err().unwrap_or("Finished")
-                });
+        let Some(session) = state.session.take() else {
+            return;
+        };
+        let stopped = session.mode() == Mode::Stopping;
+        let result = session.finish();
+        let next_track = match state.pending.take() {
+            Some(PendingPlayback::Navigate { index, mode }) => {
+                Some((state.select_track(index), mode))
             }
-            glib::ControlFlow::Break
+            Some(PendingPlayback::Replay) => {
+                state.track.clone().map(|path| (path, Some(Mode::Playing)))
+            }
+            None if !stopped && result.is_ok() => state
+                .next_index()
+                .map(|index| (state.select_track(index), Some(Mode::Playing))),
+            None => None,
+        };
+        drop(state);
+        if let Some((path, mode)) = next_track {
+            self.start(path, mode);
         } else {
-            let duration = state.session.as_ref().and_then(Session::duration_ms);
-            let seeked = state.session.as_ref().and_then(Session::take_seeked);
-            let duration_changed = state.duration_ms != duration;
-            state.duration_ms = duration;
-            let elapsed = state.session.as_ref().and_then(Session::elapsed_ms);
-            let previous_elapsed = std::mem::replace(&mut state.last_elapsed_ms, elapsed);
-            let seconds = |ms: Option<u64>| ms.map(|ms| ms / 1_000);
-            let status = if seconds(elapsed) != seconds(previous_elapsed) {
-                state
-                    .session
-                    .as_ref()
-                    .map(|session| (session.mode(), state.queued()))
+            self.idle(if stopped {
+                "Stopped"
             } else {
-                None
-            };
-            drop(state);
-            if duration_changed {
-                self.refresh();
-                self.notify_mpris();
-            } else {
-                if let Some((mode, queued)) = status {
-                    self.refresh_status(mode, elapsed, duration, queued);
-                }
-                if duration.is_some() && (elapsed != previous_elapsed || seeked.is_some()) {
-                    self.timeline.set_value(elapsed.unwrap_or_default() as f64);
-                }
+                result.err().unwrap_or("Finished")
+            });
+        }
+    }
+
+    fn refresh_progress(&self) {
+        let mut state = self.state.borrow_mut();
+        let duration = state.session.as_ref().and_then(Session::duration_ms);
+        let seeked = state.session.as_ref().and_then(Session::take_seeked);
+        let duration_changed = state.duration_ms != duration;
+        state.duration_ms = duration;
+        let elapsed = state.session.as_ref().and_then(Session::elapsed_ms);
+        let previous_elapsed = std::mem::replace(&mut state.last_elapsed_ms, elapsed);
+        let seconds = |ms: Option<u64>| ms.map(|ms| ms / 1_000);
+        let status = if seconds(elapsed) != seconds(previous_elapsed) {
+            state
+                .session
+                .as_ref()
+                .map(|session| (session.mode(), state.queued()))
+        } else {
+            None
+        };
+        drop(state);
+        if duration_changed {
+            self.refresh();
+        } else {
+            if let Some((mode, queued)) = status {
+                self.refresh_status(mode, elapsed, duration, queued);
             }
-            if let Some(ms) = seeked
-                && let Some(service) = self.mpris.borrow().as_ref()
-            {
-                service.seeked(ms);
+            if duration.is_some() && (elapsed != previous_elapsed || seeked.is_some()) {
+                self.timeline.set_value(elapsed.unwrap_or_default() as f64);
             }
-            glib::ControlFlow::Continue
+        }
+        if let Some(ms) = seeked
+            && let Some(service) = self.mpris.borrow().as_ref()
+        {
+            service.seeked(ms);
         }
     }
 
@@ -404,6 +431,8 @@ impl Player {
     fn refresh(&self) {
         let state = self.state.borrow();
         let Some(session) = &state.session else {
+            drop(state);
+            self.notify_mpris();
             return;
         };
         let mode = session.mode();
@@ -424,6 +453,8 @@ impl Player {
         self.next_action.set_enabled(state.next_index().is_some());
         self.previous_action
             .set_enabled(state.previous_index().is_some());
+        drop(state);
+        self.notify_mpris();
     }
 
     fn refresh_status(
@@ -543,6 +574,7 @@ fn build_ui(app: &gtk::Application) {
         track_name,
         status,
         timeline,
+        timeline_timer: RefCell::default(),
         play,
         stop,
         next_action: gio::SimpleAction::new("next", None),

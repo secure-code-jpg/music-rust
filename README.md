@@ -19,10 +19,10 @@ flatpak run io.github.secure_code_jpg.PlainMusic
 
 The Flatpak requests the Wayland and PulseAudio sockets plus DRI GPU access. It uses the system file chooser portal for selected files and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
 
-On systems that use software graphics, you can reduce renderer memory by selecting Cairo.
+The Flatpak uses Cairo for its controls and timeline. To try hardware-accelerated rendering, select GTK’s OpenGL renderer.
 
 ```sh
-flatpak run --env=GSK_RENDERER=cairo io.github.secure_code_jpg.PlainMusic
+flatpak run --env=GSK_RENDERER=gl io.github.secure_code_jpg.PlainMusic
 ```
 
 ## Build the Flatpak
