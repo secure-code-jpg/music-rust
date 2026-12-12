@@ -10,6 +10,8 @@ finish-args:
   - --device=dri
   - --env=GSK_RENDERER=cairo
 build-options:
+  # Flatpak searches /app/lib for bundled libraries and pkg-config metadata.
+  libdir: /app/lib
   cflags: -g0
   strip: true
   env:
