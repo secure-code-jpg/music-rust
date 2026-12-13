@@ -64,6 +64,25 @@ Install the GTK 4.24 and PulseAudio development libraries, then build with `carg
 
 Run `cargo audit` to check the locked Rust dependencies against RustSec. PulseAudio comes from the KDE runtime in the Flatpak, and the manifest pins the bundled interface libraries.
 
+## Tests
+
+Run the default suite with `cargo test --locked --all-targets`. Two opt-in tests exercise desktop services separately.
+
+In a Wayland session, run the GTK timer and MPRIS checks on a private D-Bus session.
+
+```sh
+dbus-run-session -- cargo test --locked --bin plain-music desktop_tests -- --ignored
+```
+
+For the PulseAudio check, choose a local audio clip under two seconds. This test plays it four times at unity gain. Set the decoder path to your own build if you use a custom target directory.
+
+```sh
+cargo build --locked --bins
+PLAIN_MUSIC_TEST_DECODER="$PWD/target/debug/plain-music-decoder" \
+PLAIN_MUSIC_TEST_CLIP=/path/to/short.wav \
+cargo test --locked --bin plain-music repeated_playback -- --ignored
+```
+
 ## License
 
 GNU General Public License, version 3 only. See [LICENSE](LICENSE).
