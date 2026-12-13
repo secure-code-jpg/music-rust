@@ -21,6 +21,9 @@ use audio::{Mode, Session};
 
 const APP_ID: &str = "io.github.secure_code_jpg.PlainMusic";
 
+const MAX_SELECTION_ITEMS: u32 = 4096;
+const MAX_QUEUE_PATH_BYTES: usize = 4 * 1024 * 1024;
+
 enum PendingPlayback {
     Navigate { index: usize, mode: Option<Mode> },
     Replay(Mode),
@@ -40,6 +43,38 @@ struct State {
 }
 
 impl State {
+    fn replace_queue(&mut self, files: &gio::ListModel) -> Result<(), &'static str> {
+        let count = files.n_items();
+        if count > MAX_SELECTION_ITEMS {
+            return Err("Choose at most 4,096 files at a time.");
+        }
+
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(count as usize)
+            .map_err(|_| "Not enough memory for this selection. Choose fewer files.")?;
+        let mut remaining = MAX_QUEUE_PATH_BYTES;
+        for index in 0..count {
+            let Some(file) = files.item(index).and_downcast::<gio::File>() else {
+                return Err("Could not read the file selection.");
+            };
+            let Some(path) = file.path() else {
+                continue;
+            };
+            remaining = remaining
+                .checked_sub(path.capacity())
+                .ok_or("The selected paths exceed 4 MiB. Choose fewer files.")?;
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            return Err("Choose audio files stored on this device.");
+        }
+
+        self.queue = paths;
+        self.queue_index = None;
+        Ok(())
+    }
+
     // Controls follow the destination while the outgoing worker shuts down.
     fn mode(&self) -> Option<Mode> {
         match self.pending {
@@ -203,16 +238,15 @@ impl Player {
         }
     }
 
-    fn select(self: &Rc<Self>, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            self.status
-                .set_text("Choose audio files stored on this device.");
+    fn select(self: &Rc<Self>, files: &gio::ListModel, window: &gtk::ApplicationWindow) {
+        let result = self.state.borrow_mut().replace_queue(files);
+        if let Err(message) = result {
+            gtk::AlertDialog::builder()
+                .message(message)
+                .build()
+                .show(Some(window));
             return;
         }
-        let mut state = self.state.borrow_mut();
-        state.queue = paths;
-        state.queue_index = None;
-        drop(state);
         self.navigate(0, Some(Mode::Playing));
     }
 
@@ -299,17 +333,15 @@ impl Player {
         let cancellable = gio::Cancellable::new();
         self.state.borrow_mut().chooser = Some(cancellable.clone());
         let player = Rc::downgrade(self);
+        let parent = window.downgrade();
         chooser.open_multiple(Some(window), Some(&cancellable), move |result| {
             if let Some(player) = player.upgrade() {
                 player.state.borrow_mut().chooser = None;
                 match result {
                     Ok(files) => {
-                        let paths = (0..files.n_items())
-                            .filter_map(|index| {
-                                files.item(index)?.downcast::<gio::File>().ok()?.path()
-                            })
-                            .collect();
-                        player.select(paths);
+                        if let Some(window) = parent.upgrade() {
+                            player.select(&files, &window);
+                        }
                     }
                     Err(error) if error.matches(gtk::DialogError::Failed) => {
                         player.status.set_text("Could not open the file picker.");
@@ -733,6 +765,48 @@ mod tests {
             session: mode.map(Session::without_worker),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn selection_keeps_local_paths_in_order() {
+        let files = gio::ListStore::new::<gio::File>();
+        let mut state = State::default();
+        assert!(state.replace_queue(files.upcast_ref()).is_err());
+        files.append(&gio::File::for_uri("https://example.invalid/remote.wav"));
+        assert!(state.replace_queue(files.upcast_ref()).is_err());
+        files.remove_all();
+        files.append(&gio::File::for_path("/one.wav"));
+        state.replace_queue(files.upcast_ref()).unwrap();
+        assert_eq!(state.queue, [Path::new("/one.wav")]);
+        files.append(&gio::File::for_uri("https://example.invalid/remote.wav"));
+        files.append(&gio::File::for_path("/two.wav"));
+        state.replace_queue(files.upcast_ref()).unwrap();
+        assert_eq!(state.queue, [Path::new("/one.wav"), Path::new("/two.wav")]);
+    }
+
+    #[test]
+    fn oversized_selection_preserves_playback_and_queue() {
+        let files = gio::ListStore::new::<gio::File>();
+        let file = gio::File::for_path("/track.wav");
+        for _ in 0..MAX_SELECTION_ITEMS {
+            files.append(&file);
+        }
+        let mut state = State::default();
+        state.replace_queue(files.upcast_ref()).unwrap();
+        assert_eq!(state.queue.len(), MAX_SELECTION_ITEMS as usize);
+
+        let mut playing = second_track(Some(Mode::Playing));
+        files.append(&gio::File::for_uri("https://example.invalid/remote.wav"));
+        assert!(playing.replace_queue(files.upcast_ref()).is_err());
+        files.remove_all();
+        let long_path = gio::File::for_path("/directory".repeat(150));
+        for _ in 0..MAX_SELECTION_ITEMS {
+            files.append(&long_path);
+        }
+        assert!(playing.replace_queue(files.upcast_ref()).is_err());
+        assert_eq!(playing.queue.len(), 4);
+        assert_eq!(playing.queue_index, Some(1));
+        assert!(playing.mode() == Some(Mode::Playing));
     }
 
     #[test]
