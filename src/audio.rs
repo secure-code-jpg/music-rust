@@ -31,12 +31,36 @@ pub enum Mode {
 
 pub type PlaybackResult = Result<(), &'static str>;
 
+enum Seek {
+    Idle,
+    Pending(u64),
+    InFlight(u64),
+}
+
+struct PlaybackState {
+    mode: Mode,
+    seek: Seek,
+}
+
+impl PlaybackState {
+    fn begin_seek(&mut self) -> Option<u64> {
+        let Seek::Pending(position) = self.seek else {
+            return None;
+        };
+        self.seek = Seek::InFlight(position);
+        Some(position)
+    }
+
+    fn output_interrupted(&self) -> bool {
+        self.mode == Mode::Stopping || matches!(self.seek, Seek::Pending(_))
+    }
+}
+
 struct Control {
-    mode: Mutex<Mode>,
+    state: Mutex<PlaybackState>,
     changed: Condvar,
     elapsed_ms: AtomicU64,
     duration_ms: AtomicU64,
-    seek_ms: AtomicU64,
     seeked_ms: AtomicU64,
     result: OnceLock<PlaybackResult>,
 }
@@ -44,31 +68,60 @@ struct Control {
 impl Control {
     fn new(mode: Mode) -> Self {
         Self {
-            mode: Mutex::new(mode),
+            state: Mutex::new(PlaybackState {
+                mode,
+                seek: Seek::Idle,
+            }),
             changed: Condvar::new(),
             elapsed_ms: AtomicU64::new(UNKNOWN_MS),
             duration_ms: AtomicU64::new(UNKNOWN_MS),
-            seek_ms: AtomicU64::new(UNKNOWN_MS),
             seeked_ms: AtomicU64::new(UNKNOWN_MS),
             result: OnceLock::new(),
         }
     }
 
     fn mode(&self) -> Mode {
-        *self.mode.lock().unwrap()
+        self.state.lock().unwrap().mode
     }
 
-    fn seek_pending(&self) -> bool {
-        self.seek_ms.load(Ordering::Relaxed) != UNKNOWN_MS
+    fn output_mode(&self) -> Option<Mode> {
+        let state = self.state.lock().unwrap();
+        (!state.output_interrupted()).then_some(state.mode)
+    }
+
+    fn finish_seek(&self, actual: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.mode == Mode::Stopping {
+            return;
+        }
+        if actual == UNKNOWN_MS {
+            self.duration_ms.store(UNKNOWN_MS, Ordering::Relaxed);
+            state.seek = Seek::Idle;
+            return;
+        }
+        self.elapsed_ms.store(actual, Ordering::Relaxed);
+        // A new request may have replaced the in-flight target during decoder I/O.
+        if matches!(state.seek, Seek::InFlight(_)) {
+            state.seek = Seek::Idle;
+            self.seeked_ms.store(actual, Ordering::Relaxed);
+        }
+    }
+
+    fn complete(&self, result: PlaybackResult) {
+        let mut state = self.state.lock().unwrap();
+        state.seek = Seek::Idle;
+        let _ = self.result.set(result);
     }
 
     fn wait_for_playback_or_seek(&self) -> bool {
-        let mode = self.mode.lock().unwrap();
-        let mode = self
+        let state = self.state.lock().unwrap();
+        let state = self
             .changed
-            .wait_while(mode, |mode| *mode == Mode::Paused && !self.seek_pending())
+            .wait_while(state, |state| {
+                state.mode == Mode::Paused && !state.output_interrupted()
+            })
             .unwrap();
-        *mode != Mode::Stopping
+        !state.output_interrupted()
     }
 }
 
@@ -101,7 +154,7 @@ impl Session {
                 }))
                 .unwrap_or(Err("The audio decoder stopped unexpectedly."));
                 // Playback has dropped its decoder and output before publishing completion.
-                let _ = worker_control.result.set(result);
+                worker_control.complete(result);
                 drop(updates);
             })?;
         Ok((Self { control }, events))
@@ -112,9 +165,12 @@ impl Session {
     }
 
     pub fn set_mode(&self, mode: Mode) {
-        let mut current = self.control.mode.lock().unwrap();
-        if *current != Mode::Stopping {
-            *current = mode;
+        let mut state = self.control.state.lock().unwrap();
+        if state.mode != Mode::Stopping {
+            state.mode = mode;
+            if mode == Mode::Stopping {
+                state.seek = Seek::Idle;
+            }
             self.control.changed.notify_one();
         }
     }
@@ -128,23 +184,27 @@ impl Session {
     }
 
     pub fn seek(&self, position: u64) {
-        let Some(duration) = self.duration_ms() else {
-            return;
-        };
-        let mode = self.control.mode.lock().unwrap();
-        if *mode != Mode::Stopping && !self.is_finished() {
-            self.control
-                .seek_ms
-                .store(position.min(duration - 1), Ordering::Relaxed);
-            self.control.changed.notify_one();
-        }
+        self.request_seek(|_| position);
     }
 
     pub fn seek_relative(&self, offset: i64) {
-        let position = known_ms(self.control.seek_ms.load(Ordering::Relaxed))
-            .or_else(|| self.elapsed_ms())
-            .unwrap_or_default();
-        self.seek(position.saturating_add_signed(offset));
+        self.request_seek(|position| position.saturating_add_signed(offset));
+    }
+
+    fn request_seek(&self, target: impl FnOnce(u64) -> u64) {
+        let mut state = self.control.state.lock().unwrap();
+        let Some(duration) = self.duration_ms() else {
+            return;
+        };
+        if state.mode == Mode::Stopping || self.is_finished() {
+            return;
+        }
+        let position = match state.seek {
+            Seek::Pending(ms) | Seek::InFlight(ms) => ms,
+            Seek::Idle => self.elapsed_ms().unwrap_or_default(),
+        };
+        state.seek = Seek::Pending(target(position).min(duration - 1));
+        self.control.changed.notify_one();
     }
 
     pub fn take_seeked(&self) -> Option<u64> {
@@ -207,10 +267,14 @@ fn play(
     let mut frames_written = 0u64;
     let mut position_base = 0u64;
     'playback: loop {
-        if control.mode() == Mode::Stopping {
-            return Ok(());
-        }
-        if let Some(position) = known_ms(control.seek_ms.swap(UNKNOWN_MS, Ordering::Relaxed)) {
+        let seek = {
+            let mut state = control.state.lock().unwrap();
+            if state.mode == Mode::Stopping {
+                return Ok(());
+            }
+            state.begin_seek()
+        };
+        if let Some(position) = seek {
             let Some(actual) = decoder.seek(position, control)? else {
                 return Ok(());
             };
@@ -220,18 +284,15 @@ fn play(
                 output = None;
                 frames_written = 0;
                 position_base = actual;
-                control.elapsed_ms.store(actual, Ordering::Relaxed);
-                control.seeked_ms.store(actual, Ordering::Relaxed);
-            } else {
-                control.duration_ms.store(UNKNOWN_MS, Ordering::Relaxed);
             }
+            control.finish_seek(actual);
             let _ = updates.try_send(());
         }
         let ready = match &mut output {
             Some((sink, _, _)) => sink.ready(control)?,
             None => control.wait_for_playback_or_seek(),
         };
-        if !ready || control.seek_pending() {
+        if !ready {
             continue;
         }
         let Some(frame) = decoder.next(&mut samples, control)? else {
@@ -289,5 +350,97 @@ fn play(
                 Ordering::Relaxed,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(mode: Mode) -> Session {
+        let session = Session::without_worker(mode);
+        session.control.duration_ms.store(60_000, Ordering::Relaxed);
+        session.control.elapsed_ms.store(5_000, Ordering::Relaxed);
+        session
+    }
+
+    // Split the worker at the decoder call so requests can be interleaved without sleeps.
+    fn begin_seek(session: &Session) -> Option<u64> {
+        session.control.state.lock().unwrap().begin_seek()
+    }
+
+    #[test]
+    fn relative_seeks_accumulate_across_decoder_io() {
+        for (offsets, expected) in [
+            (&[10_000][..], 25_000),
+            (&[-10_000][..], 5_000),
+            (&[10_000, 10_000][..], 35_000),
+        ] {
+            let session = track(Mode::Paused);
+            session.seek_relative(10_000);
+            assert_eq!(begin_seek(&session), Some(15_000));
+            for &offset in offsets {
+                session.seek_relative(offset);
+            }
+            session.control.finish_seek(14_980);
+            assert_eq!(session.take_seeked(), None);
+            assert!(session.control.output_mode().is_none());
+            assert_eq!(begin_seek(&session), Some(expected));
+            session.control.finish_seek(expected - 20);
+            assert_eq!(session.take_seeked(), Some(expected - 20));
+            assert!(session.mode() == Mode::Paused);
+            session.seek_relative(1_000);
+            assert_eq!(begin_seek(&session), Some(expected + 980));
+        }
+    }
+
+    #[test]
+    fn latest_absolute_target_is_the_base_for_relative_seeks() {
+        let session = track(Mode::Playing);
+        session.seek(10_000);
+        session.seek(20_000);
+        assert_eq!(begin_seek(&session), Some(20_000));
+        session.seek_relative(10_000);
+        session.control.finish_seek(19_990);
+        assert_eq!(begin_seek(&session), Some(30_000));
+        session.seek(12_000);
+        session.seek_relative(10_000);
+        session.control.finish_seek(29_990);
+        assert_eq!(begin_seek(&session), Some(22_000));
+    }
+
+    #[test]
+    fn failed_seek_disables_and_discards_queued_seeks() {
+        let session = track(Mode::Playing);
+        session.seek(20_000);
+        assert_eq!(begin_seek(&session), Some(20_000));
+        session.seek_relative(10_000);
+        session.control.finish_seek(UNKNOWN_MS);
+        session.seek_relative(10_000);
+        assert_eq!(session.duration_ms(), None);
+        assert_eq!(session.elapsed_ms(), Some(5_000));
+        assert_eq!(begin_seek(&session), None);
+        assert!(session.control.output_mode() == Some(Mode::Playing));
+    }
+
+    #[test]
+    fn stop_and_completion_discard_outstanding_seeks() {
+        let session = track(Mode::Paused);
+        session.seek(20_000);
+        assert_eq!(begin_seek(&session), Some(20_000));
+        session.seek_relative(10_000);
+        session.set_mode(Mode::Stopping);
+        session.control.finish_seek(20_000);
+        assert_eq!(session.take_seeked(), None);
+        assert!(!session.control.wait_for_playback_or_seek());
+        assert_eq!(begin_seek(&session), None);
+
+        let next = track(Mode::Playing);
+        next.seek_relative(10_000);
+        assert_eq!(begin_seek(&next), Some(15_000));
+        next.seek_relative(10_000);
+        next.control.complete(Ok(()));
+        next.seek(30_000);
+        assert_eq!(begin_seek(&next), None);
     }
 }

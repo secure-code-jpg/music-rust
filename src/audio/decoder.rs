@@ -270,7 +270,7 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(|| {
                 thread::sleep(Duration::from_millis(30));
-                *control.mode.lock().unwrap() = Mode::Stopping;
+                control.state.lock().unwrap().mode = Mode::Stopping;
             });
             let result = transfer(
                 &mut writer,

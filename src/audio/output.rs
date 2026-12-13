@@ -83,17 +83,14 @@ impl Output {
 
     pub(super) fn ready(&mut self, control: &Control) -> Result<bool, &'static str> {
         loop {
-            if control.seek_pending() {
-                return Ok(false);
-            }
-            let cork = match control.mode() {
-                Mode::Stopping => return Ok(false),
-                Mode::Playing if !self.corked => return Ok(true),
-                Mode::Paused if self.corked => {
+            let cork = match control.output_mode() {
+                None => return Ok(false),
+                Some(Mode::Playing) if !self.corked => return Ok(true),
+                Some(Mode::Paused) if self.corked => {
                     control.wait_for_playback_or_seek();
                     continue;
                 }
-                mode => mode == Mode::Paused,
+                Some(mode) => mode == Mode::Paused,
             };
             if self.stream.get_state() != StreamState::Ready {
                 return Err(OUTPUT_ERROR);
@@ -183,7 +180,7 @@ fn wait_for(
     mut ready: impl FnMut() -> Result<bool, &'static str>,
 ) -> Result<bool, &'static str> {
     let deadline = Instant::now() + OPERATION_TIMEOUT;
-    while control.mode() != Mode::Stopping && !control.seek_pending() {
+    while control.output_mode().is_some() {
         if ready()? {
             return Ok(true);
         }
