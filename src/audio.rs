@@ -31,6 +31,13 @@ pub enum Mode {
 
 pub type PlaybackResult = Result<(), &'static str>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeekOutcome {
+    Ignored,
+    Queued,
+    PastEnd,
+}
+
 enum Seek {
     Idle,
     Pending(u64),
@@ -184,27 +191,41 @@ impl Session {
     }
 
     pub fn seek(&self, position: u64) {
-        self.request_seek(|_| position);
+        self.request_seek(|_, _| Some(position));
     }
 
     pub fn seek_relative(&self, offset: i64) {
-        self.request_seek(|position| position.saturating_add_signed(offset));
+        self.request_seek(|position, _| Some(position.saturating_add_signed(offset)));
     }
 
-    fn request_seek(&self, target: impl FnOnce(u64) -> u64) {
+    pub fn seek_mpris(&self, offset_us: i64) -> SeekOutcome {
+        self.request_seek(|position, duration| {
+            // Compare before rounding so even a one-microsecond overshoot counts.
+            let target_us = position
+                .saturating_mul(1_000)
+                .saturating_add_signed(offset_us);
+            (target_us <= duration.saturating_mul(1_000)).then_some(target_us / 1_000)
+        })
+    }
+
+    fn request_seek(&self, target: impl FnOnce(u64, u64) -> Option<u64>) -> SeekOutcome {
         let mut state = self.control.state.lock().unwrap();
         let Some(duration) = self.duration_ms() else {
-            return;
+            return SeekOutcome::Ignored;
         };
         if state.mode == Mode::Stopping || self.is_finished() {
-            return;
+            return SeekOutcome::Ignored;
         }
         let position = match state.seek {
             Seek::Pending(ms) | Seek::InFlight(ms) => ms,
             Seek::Idle => self.elapsed_ms().unwrap_or_default(),
         };
-        state.seek = Seek::Pending(target(position).min(duration - 1));
+        let Some(destination) = target(position, duration) else {
+            return SeekOutcome::PastEnd;
+        };
+        state.seek = Seek::Pending(destination.min(duration - 1));
         self.control.changed.notify_one();
+        SeekOutcome::Queued
     }
 
     pub fn take_seeked(&self) -> Option<u64> {
@@ -367,6 +388,34 @@ mod tests {
     // Split the worker at the decoder call so requests can be interleaved without sleeps.
     fn begin_seek(session: &Session) -> Option<u64> {
         session.control.state.lock().unwrap().begin_seek()
+    }
+
+    #[test]
+    fn mpris_checks_the_intended_position_before_rounding() {
+        for mode in [Mode::Playing, Mode::Paused] {
+            let session = track(mode);
+            assert_eq!(session.seek_mpris(45_000_000), SeekOutcome::Queued);
+            assert_eq!(session.seek_mpris(10_000_001), SeekOutcome::PastEnd);
+            assert_eq!(begin_seek(&session), Some(50_000));
+            assert_eq!(session.seek_mpris(i64::MAX), SeekOutcome::PastEnd);
+            assert_eq!(session.seek_mpris(10_000_000), SeekOutcome::Queued);
+            session.control.finish_seek(49_992);
+            assert_eq!(begin_seek(&session), Some(59_999));
+            session.control.finish_seek(59_990);
+            assert_eq!(session.seek_mpris(i64::MIN), SeekOutcome::Queued);
+            assert_eq!(begin_seek(&session), Some(0));
+            assert!(session.mode() == mode);
+        }
+    }
+
+    #[test]
+    fn mpris_cannot_skip_when_seeking_is_unavailable() {
+        let session = Session::without_worker(Mode::Playing);
+        assert_eq!(session.seek_mpris(i64::MAX), SeekOutcome::Ignored);
+        let session = track(Mode::Playing);
+        session.set_mode(Mode::Stopping);
+        assert_eq!(session.seek_mpris(i64::MAX), SeekOutcome::Ignored);
+        assert_eq!(begin_seek(&session), None);
     }
 
     #[test]

@@ -6,7 +6,10 @@ use gtk::{
     prelude::*,
 };
 
-use crate::{APP_ID, Player, audio::Mode};
+use crate::{
+    APP_ID, Player,
+    audio::{Mode, SeekOutcome},
+};
 
 const ROOT: &str = "org.mpris.MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
@@ -77,7 +80,15 @@ impl Service {
                         "Next" => player.next(),
                         "Seek" => {
                             if let Some((offset,)) = parameters.get::<(i64,)>() {
-                                player.seek_relative(offset / 1_000);
+                                let outcome = player
+                                    .state
+                                    .borrow()
+                                    .session
+                                    .as_ref()
+                                    .map(|session| session.seek_mpris(offset));
+                                if outcome == Some(SeekOutcome::PastEnd) {
+                                    player.next();
+                                }
                             }
                         }
                         "SetPosition" => {
