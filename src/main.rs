@@ -359,12 +359,14 @@ impl Player {
     }
 
     fn set_volume(&self, value: f64) -> bool {
-        if !value.is_finite() || value < 0.0 {
+        if !value.is_finite() {
             return false;
         }
-        let gain = (value.min(1.0) * f64::from(audio::UNITY_GAIN)).round() as u16;
-        self.volume.store(gain, Ordering::Relaxed);
-        self.notify_mpris();
+        let gain = (value.clamp(0.0, 1.0) * f64::from(audio::UNITY_GAIN)).round() as u16;
+        if self.volume.load(Ordering::Relaxed) != gain {
+            self.volume.store(gain, Ordering::Relaxed);
+            self.notify_mpris();
+        }
         true
     }
 
