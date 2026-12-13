@@ -163,7 +163,7 @@ impl Player {
         state.session = Some(session);
         drop(state);
         self.refresh();
-        self.start_timeline_timer();
+        self.sync_timeline_timer();
 
         let player = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
@@ -179,13 +179,23 @@ impl Player {
         });
     }
 
-    fn start_timeline_timer(self: &Rc<Self>) {
+    fn sync_timeline_timer(self: &Rc<Self>) {
+        // A minimized Wayland window can stay mapped. GTK 4.12 added "suspended".
+        if !self.timeline.is_mapped()
+            || self.timeline.root().is_some_and(|root| {
+                root.has_property("suspended") && root.property::<bool>("suspended")
+            })
+        {
+            self.stop_timeline_timer();
+            return;
+        }
         if self.timeline_timer.borrow().is_some()
             || self.state.borrow().pending.is_some()
             || self.mode() != Some(Mode::Playing)
         {
             return;
         }
+        self.refresh_progress();
         let player = Rc::downgrade(self);
         let timer = glib::timeout_add_local(Duration::from_millis(100), move || {
             let Some(player) = player.upgrade() else {
@@ -330,7 +340,7 @@ impl Player {
             self.start(path, Some(Mode::Playing));
         } else {
             self.refresh();
-            self.start_timeline_timer();
+            self.sync_timeline_timer();
         }
     }
 
@@ -660,6 +670,30 @@ fn build_ui(app: &gtk::Application) {
         app.set_accels_for_action(&name, &[shortcut]);
         button.set_action_name(Some(&name));
     }
+    player.timeline.connect_map({
+        let player = Rc::downgrade(&player);
+        move |_| {
+            if let Some(player) = player.upgrade() {
+                player.sync_timeline_timer();
+            }
+        }
+    });
+    player.timeline.connect_unmap({
+        let player = Rc::downgrade(&player);
+        move |_| {
+            if let Some(player) = player.upgrade() {
+                player.stop_timeline_timer();
+            }
+        }
+    });
+    window.connect_notify_local(Some("suspended"), {
+        let player = Rc::downgrade(&player);
+        move |_, _| {
+            if let Some(player) = player.upgrade() {
+                player.sync_timeline_timer();
+            }
+        }
+    });
     player.timeline.connect_change_value({
         let player = Rc::downgrade(&player);
         move |_, _, position| {
