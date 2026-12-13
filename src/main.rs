@@ -23,7 +23,7 @@ const APP_ID: &str = "io.github.secure_code_jpg.PlainMusic";
 
 enum PendingPlayback {
     Navigate { index: usize, mode: Option<Mode> },
-    Replay,
+    Replay(Mode),
 }
 
 #[derive(Default)]
@@ -40,6 +40,68 @@ struct State {
 }
 
 impl State {
+    // Controls follow the destination while the outgoing worker shuts down.
+    fn mode(&self) -> Option<Mode> {
+        match self.pending {
+            Some(PendingPlayback::Navigate { mode, .. }) => mode,
+            Some(PendingPlayback::Replay(mode)) => Some(mode),
+            None => self
+                .session
+                .as_ref()
+                .filter(|session| !session.is_finished())
+                .map(Session::mode)
+                .filter(|mode| *mode != Mode::Stopping),
+        }
+    }
+
+    fn navigate(&mut self, index: usize, mode: Option<Mode>) -> Option<PathBuf> {
+        if let Some(session) = &self.session {
+            session.set_mode(Mode::Stopping);
+            self.pending = Some(PendingPlayback::Navigate { index, mode });
+            None
+        } else {
+            Some(self.select_track(index))
+        }
+    }
+
+    fn play(&mut self) -> Option<PathBuf> {
+        let Some(session) = &self.session else {
+            return self.track.clone();
+        };
+        match &mut self.pending {
+            Some(PendingPlayback::Navigate { mode, .. }) => *mode = Some(Mode::Playing),
+            Some(PendingPlayback::Replay(mode)) => *mode = Mode::Playing,
+            None if session.is_finished() || session.mode() == Mode::Stopping => {
+                self.pending = Some(PendingPlayback::Replay(Mode::Playing));
+            }
+            None => session.set_mode(Mode::Playing),
+        }
+        None
+    }
+
+    fn pause(&mut self) {
+        match &mut self.pending {
+            Some(PendingPlayback::Navigate { mode, .. }) => {
+                if mode.is_some() {
+                    *mode = Some(Mode::Paused);
+                }
+            }
+            Some(PendingPlayback::Replay(mode)) => *mode = Mode::Paused,
+            None => {
+                if let Some(session) = &self.session {
+                    session.set_mode(Mode::Paused);
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.pending = None;
+        if let Some(session) = &self.session {
+            session.set_mode(Mode::Stopping);
+        }
+    }
+
     fn navigation_index(&self) -> Option<usize> {
         match self.pending {
             Some(PendingPlayback::Navigate { index, .. }) => Some(index),
@@ -57,7 +119,7 @@ impl State {
     }
 
     fn queued(&self) -> usize {
-        self.queue.len() - self.queue_index.map_or(0, |index| index + 1)
+        self.queue.len() - self.navigation_index().map_or(0, |index| index + 1)
     }
 
     fn select_track(&mut self, index: usize) -> PathBuf {
@@ -118,7 +180,10 @@ impl Player {
     }
 
     fn start_timeline_timer(self: &Rc<Self>) {
-        if self.mode() != Some(Mode::Playing) || self.timeline_timer.borrow().is_some() {
+        if self.timeline_timer.borrow().is_some()
+            || self.state.borrow().pending.is_some()
+            || self.mode() != Some(Mode::Playing)
+        {
             return;
         }
         let player = Rc::downgrade(self);
@@ -182,37 +247,24 @@ impl Player {
     fn next(self: &Rc<Self>) {
         let index = self.state.borrow().next_index();
         if let Some(index) = index {
-            self.navigate(index, self.navigation_mode());
+            self.navigate(index, self.mode());
         }
     }
 
     fn previous(self: &Rc<Self>) {
         let index = self.state.borrow().previous_index();
         if let Some(index) = index {
-            self.navigate(index, self.navigation_mode());
-        }
-    }
-
-    fn navigation_mode(&self) -> Option<Mode> {
-        match self.state.borrow().pending {
-            Some(PendingPlayback::Navigate { mode, .. }) => mode,
-            Some(PendingPlayback::Replay) => Some(Mode::Playing),
-            None => self.mode().filter(|mode| *mode != Mode::Stopping),
+            self.navigate(index, self.mode());
         }
     }
 
     fn navigate(self: &Rc<Self>, index: usize, mode: Option<Mode>) {
-        let mut state = self.state.borrow_mut();
-        if let Some(session) = &state.session {
-            session.set_mode(Mode::Stopping);
-            state.pending = Some(PendingPlayback::Navigate { index, mode });
-            drop(state);
+        let path = self.state.borrow_mut().navigate(index, mode);
+        if let Some(path) = path {
+            self.start(path, mode);
+        } else {
             self.stop_timeline_timer();
             self.refresh();
-        } else {
-            let path = state.select_track(index);
-            drop(state);
-            self.start(path, mode);
         }
     }
 
@@ -269,39 +321,21 @@ impl Player {
     }
 
     fn mode(&self) -> Option<Mode> {
-        self.state
-            .borrow()
-            .session
-            .as_ref()
-            .filter(|session| !session.is_finished())
-            .map(Session::mode)
+        self.state.borrow().mode()
     }
 
     fn play(self: &Rc<Self>) {
-        let mut state = self.state.borrow_mut();
-        if let Some(session) = &state.session {
-            if session.is_finished() || session.mode() == Mode::Stopping {
-                match &mut state.pending {
-                    Some(PendingPlayback::Navigate { mode, .. }) => *mode = Some(Mode::Playing),
-                    Some(PendingPlayback::Replay) => {}
-                    None => state.pending = Some(PendingPlayback::Replay),
-                }
-            } else {
-                session.set_mode(Mode::Playing);
-            }
-            drop(state);
+        let path = self.state.borrow_mut().play();
+        if let Some(path) = path {
+            self.start(path, Some(Mode::Playing));
+        } else {
             self.refresh();
             self.start_timeline_timer();
-        } else if let Some(path) = state.track.clone() {
-            drop(state);
-            self.start(path, Some(Mode::Playing));
         }
     }
 
     fn pause(&self) {
-        if let Some(session) = &self.state.borrow().session {
-            session.set_mode(Mode::Paused);
-        }
+        self.state.borrow_mut().pause();
         self.stop_timeline_timer();
         self.refresh();
     }
@@ -315,12 +349,7 @@ impl Player {
     }
 
     fn stop(&self) {
-        let mut state = self.state.borrow_mut();
-        if let Some(session) = &state.session {
-            session.set_mode(Mode::Stopping);
-        }
-        state.pending = None;
-        drop(state);
+        self.state.borrow_mut().stop();
         self.stop_timeline_timer();
         self.refresh();
     }
@@ -357,8 +386,8 @@ impl Player {
             Some(PendingPlayback::Navigate { index, mode }) => {
                 Some((state.select_track(index), mode))
             }
-            Some(PendingPlayback::Replay) => {
-                state.track.clone().map(|path| (path, Some(Mode::Playing)))
+            Some(PendingPlayback::Replay(mode)) => {
+                state.track.clone().map(|path| (path, Some(mode)))
             }
             None if !stopped && result.is_ok() => state
                 .next_index()
@@ -379,6 +408,9 @@ impl Player {
 
     fn refresh_progress(&self) {
         let mut state = self.state.borrow_mut();
+        if state.pending.is_some() {
+            return;
+        }
         let duration = state.session.as_ref().and_then(Session::duration_ms);
         let seeked = state.session.as_ref().and_then(Session::take_seeked);
         let duration_changed = state.duration_ms != duration;
@@ -435,9 +467,13 @@ impl Player {
             self.notify_mpris();
             return;
         };
-        let mode = session.mode();
-        let elapsed = session.elapsed_ms();
-        self.refresh_status(mode, elapsed, state.duration_ms, state.queued());
+        let mode = state.mode().unwrap_or(Mode::Stopping);
+        let (elapsed, duration) = if state.pending.is_some() {
+            (None, None)
+        } else {
+            (session.elapsed_ms(), state.duration_ms)
+        };
+        self.refresh_status(mode, elapsed, duration, state.queued());
         self.play.set_label(if mode == Mode::Playing {
             "Pause"
         } else {
@@ -445,11 +481,10 @@ impl Player {
         });
         self.play.set_sensitive(mode != Mode::Stopping);
         self.stop.set_sensitive(mode != Mode::Stopping);
-        self.timeline
-            .set_range(0.0, state.duration_ms.unwrap_or(1) as f64);
+        self.timeline.set_range(0.0, duration.unwrap_or(1) as f64);
         self.timeline.set_value(elapsed.unwrap_or_default() as f64);
         self.timeline
-            .set_sensitive(state.duration_ms.is_some() && mode != Mode::Stopping);
+            .set_sensitive(duration.is_some() && mode != Mode::Stopping);
         self.next_action.set_enabled(state.next_index().is_some());
         self.previous_action
             .set_enabled(state.previous_index().is_some());
@@ -680,4 +715,83 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn second_track(mode: Option<Mode>) -> State {
+        State {
+            queue: ["first", "second", "third", "fourth"]
+                .map(PathBuf::from)
+                .into(),
+            queue_index: Some(1),
+            track: Some("second".into()),
+            session: mode.map(Session::without_worker),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn pause_follows_pending_navigation_in_both_directions() {
+        for (direction, destination) in [
+            (State::previous_index as fn(&State) -> Option<usize>, 0),
+            (State::next_index, 2),
+        ] {
+            let mut state = second_track(Some(Mode::Playing));
+            let index = direction(&state).unwrap();
+            assert!(state.navigate(index, state.mode()).is_none());
+            state.pause();
+            assert_eq!(state.navigation_index(), Some(destination));
+            assert!(state.mode() == Some(Mode::Paused));
+            assert!(state.session.as_ref().unwrap().mode() == Mode::Stopping);
+        }
+    }
+
+    #[test]
+    fn repeated_navigation_uses_the_last_target_and_command() {
+        let mut state = second_track(Some(Mode::Playing));
+        for _ in 0..2 {
+            state.navigate(state.next_index().unwrap(), state.mode());
+        }
+        state.pause();
+        assert_eq!(state.navigation_index(), Some(3));
+        assert_eq!(state.queued(), 0);
+        assert!(state.mode() == Some(Mode::Paused));
+        state.play();
+        assert!(state.mode() == Some(Mode::Playing));
+        state.stop();
+        assert!(state.pending.is_none());
+        assert_eq!(state.navigation_index(), Some(1));
+        assert!(state.mode().is_none());
+    }
+
+    #[test]
+    fn navigation_preserves_paused_and_stopped_modes() {
+        let mut state = second_track(Some(Mode::Paused));
+        state.navigate(2, state.mode());
+        assert!(state.mode() == Some(Mode::Paused));
+        state.stop();
+        state.navigate(2, state.mode());
+        state.pause();
+        assert!(state.mode().is_none());
+        let mut idle = second_track(None);
+        assert_eq!(idle.navigate(2, idle.mode()), Some("third".into()));
+        assert!(idle.mode().is_none());
+    }
+
+    #[test]
+    fn pause_during_replay_keeps_the_outgoing_worker_stopped() {
+        let mut state = second_track(Some(Mode::Playing));
+        state.stop();
+        state.play();
+        state.pause();
+        assert!(matches!(
+            state.pending,
+            Some(PendingPlayback::Replay(Mode::Paused))
+        ));
+        assert!(state.mode() == Some(Mode::Paused));
+        assert!(state.session.as_ref().unwrap().mode() == Mode::Stopping);
+    }
 }

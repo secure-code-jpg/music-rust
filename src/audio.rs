@@ -77,6 +77,13 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(super) fn without_worker(mode: Mode) -> Self {
+        Self {
+            control: Arc::new(Control::new(mode)),
+        }
+    }
+
     pub fn start(
         path: PathBuf,
         volume: Arc<AtomicU16>,
