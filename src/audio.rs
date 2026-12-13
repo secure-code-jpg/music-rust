@@ -144,6 +144,14 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_track(mode: Mode) -> Session {
+        let session = Self::without_worker(mode);
+        session.control.duration_ms.store(60_000, Ordering::Relaxed);
+        session.control.elapsed_ms.store(5_000, Ordering::Relaxed);
+        session
+    }
+
     pub fn start(
         path: PathBuf,
         volume: Arc<AtomicU16>,
@@ -378,22 +386,51 @@ fn play(
 mod tests {
     use super::*;
 
-    fn track(mode: Mode) -> Session {
-        let session = Session::without_worker(mode);
-        session.control.duration_ms.store(60_000, Ordering::Relaxed);
-        session.control.elapsed_ms.store(5_000, Ordering::Relaxed);
-        session
-    }
-
     // Split the worker at the decoder call so requests can be interleaved without sleeps.
     fn begin_seek(session: &Session) -> Option<u64> {
         session.control.state.lock().unwrap().begin_seek()
     }
 
     #[test]
+    fn repeated_cancellation_releases_worker_resources() {
+        check_workers(Path::new(""), Mode::Paused);
+    }
+
+    #[test]
+    #[ignore = "requires a short local clip, the decoder binary and PulseAudio"]
+    fn repeated_playback_releases_worker_resources() {
+        let clip = std::env::var_os("PLAIN_MUSIC_TEST_CLIP").expect("set PLAIN_MUSIC_TEST_CLIP");
+        check_workers(Path::new(&clip), Mode::Playing);
+    }
+
+    fn check_workers(path: &Path, mode: Mode) {
+        use std::time::{Duration, Instant};
+
+        let volume = Arc::new(AtomicU16::new(UNITY_GAIN));
+        for _ in 0..4 {
+            let (session, mut events) =
+                Session::start(path.to_owned(), Arc::clone(&volume), mode).unwrap();
+            if mode == Mode::Paused {
+                assert!(!session.is_finished());
+                session.set_mode(Mode::Stopping);
+            }
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while events.try_recv() != Err(mpsc::TryRecvError::Closed)
+                || Arc::strong_count(&volume) != 1
+            {
+                assert!(Instant::now() < deadline, "playback worker did not exit");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let elapsed = session.elapsed_ms();
+            assert_eq!(session.finish(), Ok(()));
+            assert_eq!(elapsed.is_some(), mode == Mode::Playing);
+        }
+    }
+
+    #[test]
     fn mpris_checks_the_intended_position_before_rounding() {
         for mode in [Mode::Playing, Mode::Paused] {
-            let session = track(mode);
+            let session = Session::test_track(mode);
             assert_eq!(session.seek_mpris(45_000_000), SeekOutcome::Queued);
             assert_eq!(session.seek_mpris(10_000_001), SeekOutcome::PastEnd);
             assert_eq!(begin_seek(&session), Some(50_000));
@@ -412,7 +449,7 @@ mod tests {
     fn mpris_cannot_skip_when_seeking_is_unavailable() {
         let session = Session::without_worker(Mode::Playing);
         assert_eq!(session.seek_mpris(i64::MAX), SeekOutcome::Ignored);
-        let session = track(Mode::Playing);
+        let session = Session::test_track(Mode::Playing);
         session.set_mode(Mode::Stopping);
         assert_eq!(session.seek_mpris(i64::MAX), SeekOutcome::Ignored);
         assert_eq!(begin_seek(&session), None);
@@ -425,7 +462,7 @@ mod tests {
             (&[-10_000][..], 5_000),
             (&[10_000, 10_000][..], 35_000),
         ] {
-            let session = track(Mode::Paused);
+            let session = Session::test_track(Mode::Paused);
             session.seek_relative(10_000);
             assert_eq!(begin_seek(&session), Some(15_000));
             for &offset in offsets {
@@ -445,7 +482,7 @@ mod tests {
 
     #[test]
     fn latest_absolute_target_is_the_base_for_relative_seeks() {
-        let session = track(Mode::Playing);
+        let session = Session::test_track(Mode::Playing);
         session.seek(10_000);
         session.seek(20_000);
         assert_eq!(begin_seek(&session), Some(20_000));
@@ -460,7 +497,7 @@ mod tests {
 
     #[test]
     fn failed_seek_disables_and_discards_queued_seeks() {
-        let session = track(Mode::Playing);
+        let session = Session::test_track(Mode::Playing);
         session.seek(20_000);
         assert_eq!(begin_seek(&session), Some(20_000));
         session.seek_relative(10_000);
@@ -474,7 +511,7 @@ mod tests {
 
     #[test]
     fn stop_and_completion_discard_outstanding_seeks() {
-        let session = track(Mode::Paused);
+        let session = Session::test_track(Mode::Paused);
         session.seek(20_000);
         assert_eq!(begin_seek(&session), Some(20_000));
         session.seek_relative(10_000);
@@ -484,7 +521,7 @@ mod tests {
         assert!(!session.control.wait_for_playback_or_seek());
         assert_eq!(begin_seek(&session), None);
 
-        let next = track(Mode::Playing);
+        let next = Session::test_track(Mode::Playing);
         next.seek_relative(10_000);
         assert_eq!(begin_seek(&next), Some(15_000));
         next.seek_relative(10_000);

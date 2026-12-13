@@ -2,6 +2,8 @@
 
 mod audio;
 mod decoder_protocol;
+#[cfg(test)]
+mod desktop_tests;
 mod mpris;
 
 use std::{
@@ -401,10 +403,9 @@ impl Player {
     }
 
     fn set_volume(&self, value: f64) -> bool {
-        if !value.is_finite() {
+        let Some(gain) = volume_gain(value) else {
             return false;
-        }
-        let gain = (value.clamp(0.0, 1.0) * f64::from(audio::UNITY_GAIN)).round() as u16;
+        };
         if self.volume.load(Ordering::Relaxed) != gain {
             self.volume.store(gain, Ordering::Relaxed);
             self.notify_mpris();
@@ -587,6 +588,12 @@ fn display_name(path: &Path) -> String {
     }
 }
 
+fn volume_gain(value: f64) -> Option<u16> {
+    value
+        .is_finite()
+        .then(|| (value.clamp(0.0, 1.0) * f64::from(audio::UNITY_GAIN)).round() as u16)
+}
+
 fn timestamp(ms: u64) -> String {
     let seconds = ms / 1_000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -597,6 +604,19 @@ fn build_ui(app: &gtk::Application) {
         window.present();
         return;
     }
+    let (window, player) = create_window(app);
+    window.connect_close_request(move |_| {
+        player.stop();
+        let chooser = player.state.borrow_mut().chooser.take();
+        if let Some(chooser) = chooser {
+            chooser.cancel();
+        }
+        glib::Propagation::Proceed
+    });
+    window.present();
+}
+
+fn create_window(app: &gtk::Application) -> (gtk::ApplicationWindow, Rc<Player>) {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Plain Music")
@@ -767,15 +787,7 @@ fn build_ui(app: &gtk::Application) {
             }
         }
     });
-    window.connect_close_request(move |_| {
-        player.stop();
-        let chooser = player.state.borrow_mut().chooser.take();
-        if let Some(chooser) = chooser {
-            chooser.cancel();
-        }
-        glib::Propagation::Proceed
-    });
-    window.present();
+    (window, player)
 }
 
 fn main() -> glib::ExitCode {
@@ -799,6 +811,34 @@ mod tests {
             session: mode.map(Session::without_worker),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn volume_clamps_finite_values_and_rejects_nonfinite_values() {
+        for (value, gain) in [(-1.0, 0), (0.0, 0), (0.5, 500), (1.0, 1000), (2.0, 1000)] {
+            assert_eq!(volume_gain(value), Some(gain));
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(volume_gain(value), None);
+        }
+    }
+
+    #[test]
+    fn queue_boundaries_follow_pending_navigation_until_stop() {
+        let mut state = second_track(Some(Mode::Playing));
+        for (index, previous, next, queued) in [
+            (0, None, Some(1), 3),
+            (1, Some(0), Some(2), 2),
+            (3, Some(2), None, 0),
+        ] {
+            state.navigate(index, state.mode());
+            assert_eq!(state.previous_index(), previous);
+            assert_eq!(state.next_index(), next);
+            assert_eq!(state.queued(), queued);
+        }
+        state.stop();
+        assert_eq!(state.navigation_index(), Some(1));
+        assert_eq!(state.queued(), 2);
     }
 
     #[test]

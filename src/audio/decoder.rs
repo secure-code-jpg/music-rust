@@ -45,6 +45,11 @@ impl Decoder {
         let executable = std::env::current_exe()
             .map_err(|_| "Could not locate the audio decoder.")?
             .with_file_name("plain-music-decoder");
+        // Cargo puts the test harness and the decoder binary in different directories.
+        #[cfg(test)]
+        let executable = std::env::var_os("PLAIN_MUSIC_TEST_DECODER")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(executable);
         let mut child = Command::new(executable)
             .env_clear()
             .stdin(Stdio::piped())
