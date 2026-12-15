@@ -21,7 +21,7 @@ flatpak run io.github.secure_code_jpg.PlainMusic
 
 The Flatpak requests the Wayland and PulseAudio sockets without direct GPU device access. It uses the system file chooser portal for selected files and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
 
-The Flatpak uses Cairo software rendering for its controls and timeline. The playback timeline refreshes at 5 Hz (every 200 ms) while playing and visible; this does not change audio playback timing.
+The Flatpak uses Cairo software rendering for its controls and timeline. The playback timeline refreshes at 1 Hz (every second) while playing and visible; this does not change audio playback timing.
 
 ## Build the Flatpak
 
