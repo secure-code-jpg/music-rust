@@ -7,7 +7,6 @@ finish-args:
   - --no-inherit-permissions
   - --socket=wayland
   - --socket=pulseaudio
-  - --env=GSK_RENDERER=cairo
 build-options:
   # Flatpak searches /app/lib for bundled libraries and pkg-config metadata.
   libdir: /app/lib
@@ -55,46 +54,6 @@ modules:
       - type: archive
         url: https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz
         sha256: edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd
-  - name: pango
-    buildsystem: meson
-    config-opts:
-      - -Dxft=disabled
-      - -Dintrospection=disabled
-      - -Dbuild-testsuite=false
-      - -Dbuild-examples=false
-    post-install:
-      - install -Dm644 ../COPYING /app/share/licenses/pango/COPYING
-    cleanup:
-      - /bin/pango-list
-      - /bin/pango-segmentation
-      - /bin/pango-view
-    sources:
-      - type: archive
-        url: https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz
-        sha256: 342385b6ca3b7c73455d7c80a13b7dbe4489e00bc3bd4c5bd6ed4dce421e374a
-  - name: gtk4
-    buildsystem: meson
-    config-opts:
-      - -Dx11-backend=false
-      - -Dwayland-backend=true
-      - -Dvulkan=disabled
-      - -Dintrospection=disabled
-      - -Dmedia-gstreamer=disabled
-      - -Dprint-cups=disabled
-      - -Dbuild-demos=false
-      - -Dbuild-examples=false
-      - -Dbuild-tests=false
-      - -Dbuild-testsuite=false
-    post-install:
-      - install -Dm644 ../COPYING /app/share/licenses/gtk4/COPYING
-    cleanup:
-      - /bin/gtk4-*
-      - /share/gettext/its
-      - /share/gtk-4.0/gtk4builder.rng
-    sources:
-      - type: archive
-        url: https://download.gnome.org/sources/gtk/4.24/gtk-4.24.2.tar.xz
-        sha256: 05561abc25d1b1400136bf79ab68830cb4b053d1922ae97e551b3f19755bf3cb
   - name: plain-music
     buildsystem: simple
     build-commands:
