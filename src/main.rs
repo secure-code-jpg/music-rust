@@ -5,19 +5,20 @@ mod decoder_protocol;
 #[cfg(test)]
 mod desktop_tests;
 mod mpris;
+mod ui;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU16, Ordering},
     },
     time::Duration,
 };
 
-use gtk::{gio, glib, prelude::*};
+use gio::prelude::*;
 
 use audio::{Mode, Session};
 
@@ -41,7 +42,7 @@ struct State {
     session: Option<Session>,
     duration_ms: Option<u64>,
     last_elapsed_ms: Option<u64>,
-    chooser: Option<gio::Cancellable>,
+    chooser: bool,
 }
 
 impl State {
@@ -165,23 +166,86 @@ impl State {
     }
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct View {
+    track_name: String,
+    status: String,
+    mode: Option<Mode>,
+    duration: Option<u64>,
+    elapsed: u64,
+    can_play: bool,
+    can_stop: bool,
+    can_next: bool,
+    can_previous: bool,
+    can_seek: bool,
+    choosing: bool,
+}
+
 struct Player {
     state: RefCell<State>,
     mpris: RefCell<Option<mpris::Service>>,
     volume: Arc<AtomicU16>,
-    track_name: gtk::Label,
-    status: gtk::Label,
-    timeline: gtk::Scale,
+    status: RefCell<String>,
     timeline_timer: RefCell<Option<glib::SourceId>>,
-    play: gtk::Button,
-    stop: gtk::Button,
-    next_action: gio::SimpleAction,
-    previous_action: gio::SimpleAction,
+    visible: Cell<bool>,
+    view: Arc<Mutex<View>>,
+    context: egui::Context,
 }
 
 impl Player {
+    fn new(context: egui::Context, view: Arc<Mutex<View>>) -> Rc<Self> {
+        let player = Rc::new(Self {
+            state: RefCell::default(),
+            mpris: RefCell::default(),
+            volume: Arc::new(AtomicU16::new(audio::UNITY_GAIN)),
+            status: RefCell::new("Open audio files to begin".into()),
+            timeline_timer: RefCell::default(),
+            visible: Cell::new(true),
+            view,
+            context,
+        });
+        player.publish();
+        player
+    }
+
+    fn publish(&self) {
+        let state = self.state.borrow();
+        let mode = state.mode();
+        let active = state.session.is_some() && state.pending.is_none();
+        let view = View {
+            track_name: state.track.as_deref().map(display_name)
+                .unwrap_or_else(|| "No track selected".into()),
+            status: self.status.borrow().clone(),
+            mode,
+            duration: if active { state.duration_ms } else { None },
+            elapsed: if active { state.last_elapsed_ms.unwrap_or_default() } else { 0 },
+            can_play: state.track.is_some() || mode.is_some(),
+            can_stop: mode.is_some(),
+            can_next: state.next_index().is_some(),
+            can_previous: state.previous_index().is_some(),
+            can_seek: active && state.duration_ms.is_some() && mode.is_some(),
+            choosing: state.chooser,
+        };
+        drop(state);
+        let mut previous = self.view.lock().expect("view lock");
+        if *previous != view {
+            *previous = view;
+            drop(previous);
+            if self.visible.get() {
+                self.context.request_repaint();
+            }
+        }
+    }
+
+    fn set_visible(self: &Rc<Self>, visible: bool) {
+        self.visible.set(visible);
+        self.sync_timeline_timer();
+        if visible {
+            self.context.request_repaint();
+        }
+    }
+
     fn start(self: &Rc<Self>, path: PathBuf, mode: Option<Mode>) {
-        self.track_name.set_text(&display_name(&path));
         let mut state = self.state.borrow_mut();
         state.track_number = state.track_number.wrapping_add(1);
         state.track = Some(path.clone());
@@ -217,12 +281,7 @@ impl Player {
     }
 
     fn sync_timeline_timer(self: &Rc<Self>) {
-        // A minimized Wayland window can stay mapped. GTK 4.12 added "suspended".
-        if !self.timeline.is_mapped()
-            || self.timeline.root().is_some_and(|root| {
-                root.has_property("suspended") && root.property::<bool>("suspended")
-            })
-        {
+        if !self.visible.get() {
             self.stop_timeline_timer();
             return;
         }
@@ -250,13 +309,11 @@ impl Player {
         }
     }
 
-    fn select(self: &Rc<Self>, files: &gio::ListModel, window: &gtk::ApplicationWindow) {
+    fn select(self: &Rc<Self>, files: &gio::ListModel) {
         let result = self.state.borrow_mut().replace_queue(files);
         if let Err(message) = result {
-            gtk::AlertDialog::builder()
-                .message(message)
-                .build()
-                .show(Some(window));
+            self.status.replace(message.into());
+            self.publish();
             return;
         }
         self.navigate(0, Some(Mode::Playing));
@@ -314,53 +371,32 @@ impl Player {
         }
     }
 
-    fn choose(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
-        if self.state.borrow().chooser.is_some() {
+    fn choose(self: &Rc<Self>) {
+        if self.state.borrow().chooser {
             return;
         }
-
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Audio files"));
-        filter.add_mime_type("audio/mpeg");
-        filter.add_mime_type("audio/flac");
-        filter.add_mime_type("audio/ogg");
-        filter.add_mime_type("audio/x-wav");
-        for extension in ["mp3", "flac", "ogg", "oga", "wav"] {
-            filter.add_suffix(extension);
-        }
-        let all_files = gtk::FileFilter::new();
-        all_files.set_name(Some("All files"));
-        all_files.add_pattern("*");
-
-        let filters = gio::ListStore::new::<gtk::FileFilter>();
-        filters.append(&filter);
-        filters.append(&all_files);
-        let chooser = gtk::FileDialog::builder()
-            .title("Open audio files")
-            .modal(true)
-            .accept_label("Open")
-            .filters(&filters)
-            .default_filter(&filter)
-            .build();
-        let cancellable = gio::Cancellable::new();
-        self.state.borrow_mut().chooser = Some(cancellable.clone());
-        let player = Rc::downgrade(self);
-        let parent = window.downgrade();
-        chooser.open_multiple(Some(window), Some(&cancellable), move |result| {
-            if let Some(player) = player.upgrade() {
-                player.state.borrow_mut().chooser = None;
-                match result {
-                    Ok(files) => {
-                        if let Some(window) = parent.upgrade() {
-                            player.select(&files, &window);
-                        }
+        self.state.borrow_mut().chooser = true;
+        self.publish();
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let files = rfd::AsyncFileDialog::new()
+                .set_title("Open audio files")
+                .add_filter("Audio files", &["mp3", "flac", "ogg", "oga", "wav"])
+                .pick_files().await;
+            let Some(player) = weak.upgrade() else { return };
+            player.state.borrow_mut().chooser = false;
+            if let Some(files) = files {
+                if files.len() > MAX_SELECTION_ITEMS as usize {
+                    player.status.replace("Choose at most 4,096 files at a time.".into());
+                } else {
+                    let list = gio::ListStore::new::<gio::File>();
+                    for file in files {
+                        list.append(&gio::File::for_path(file.path()));
                     }
-                    Err(error) if error.matches(gtk::DialogError::Failed) => {
-                        player.status.set_text("Could not open the file picker.");
-                    }
-                    Err(_) => {}
+                    player.select(list.upcast_ref());
                 }
             }
+            player.publish();
         });
     }
 
@@ -478,8 +514,8 @@ impl Player {
             if let Some((mode, queued)) = status {
                 self.refresh_status(mode, elapsed, duration, queued);
             }
-            if duration.is_some() && (elapsed != previous_elapsed || seeked.is_some()) {
-                self.timeline.set_value(elapsed.unwrap_or_default() as f64);
+            if elapsed != previous_elapsed || seeked.is_some() {
+                self.publish();
             }
         }
         if let Some(ms) = seeked
@@ -490,25 +526,17 @@ impl Player {
     }
 
     fn idle(&self, text: &str) {
-        let state = self.state.borrow();
-        self.status
-            .set_text(&status_with_queue(text.into(), state.queued()));
-        self.play.set_label("Play");
-        self.play.set_sensitive(state.track.is_some());
-        self.stop.set_sensitive(false);
-        self.timeline.set_sensitive(false);
-        self.timeline.set_value(0.0);
-        self.next_action.set_enabled(state.next_index().is_some());
-        self.previous_action
-            .set_enabled(state.previous_index().is_some());
-        drop(state);
+        let queued = self.state.borrow().queued();
+        self.status.replace(status_with_queue(text.into(), queued));
+        self.publish();
         self.notify_mpris();
     }
 
     fn refresh(&self) {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         let Some(session) = &state.session else {
             drop(state);
+            self.publish();
             self.notify_mpris();
             return;
         };
@@ -518,22 +546,11 @@ impl Player {
         } else {
             (session.elapsed_ms(), state.duration_ms)
         };
-        self.refresh_status(mode, elapsed, duration, state.queued());
-        self.play.set_label(if mode == Mode::Playing {
-            "Pause"
-        } else {
-            "Play"
-        });
-        self.play.set_sensitive(mode != Mode::Stopping);
-        self.stop.set_sensitive(mode != Mode::Stopping);
-        self.timeline.set_range(0.0, duration.unwrap_or(1) as f64);
-        self.timeline.set_value(elapsed.unwrap_or_default() as f64);
-        self.timeline
-            .set_sensitive(duration.is_some() && mode != Mode::Stopping);
-        self.next_action.set_enabled(state.next_index().is_some());
-        self.previous_action
-            .set_enabled(state.previous_index().is_some());
+        state.last_elapsed_ms = elapsed;
+        let queued = state.queued();
         drop(state);
+        self.refresh_status(mode, elapsed, duration, queued);
+        self.publish();
         self.notify_mpris();
     }
 
@@ -559,9 +576,7 @@ impl Player {
             (Mode::Playing, None) => "Opening…".into(),
         };
         let label = status_with_queue(label, queued);
-        if self.status.text() != label {
-            self.status.set_text(&label);
-        }
+        self.status.replace(label);
     }
 }
 
@@ -599,202 +614,14 @@ fn timestamp(ms: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn build_ui(app: &gtk::Application) {
-    if let Some(window) = app.active_window() {
-        window.present();
-        return;
+fn main() -> std::process::ExitCode {
+    match ui::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Plain Music: {error}");
+            std::process::ExitCode::FAILURE
+        }
     }
-    let (window, player) = create_window(app);
-    window.connect_close_request(move |_| {
-        player.stop();
-        let chooser = player.state.borrow_mut().chooser.take();
-        if let Some(chooser) = chooser {
-            chooser.cancel();
-        }
-        glib::Propagation::Proceed
-    });
-    window.present();
-}
-
-fn create_window(app: &gtk::Application) -> (gtk::ApplicationWindow, Rc<Player>) {
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("Plain Music")
-        .default_width(420)
-        .default_height(168)
-        .build();
-    let track_name = gtk::Label::builder()
-        .label("No track selected")
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .xalign(0.0)
-        .css_classes(["title-2"])
-        .build();
-    let status = gtk::Label::builder()
-        .label("Open audio files to begin")
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["dim-label"])
-        .build();
-    let timeline = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
-    timeline.set_draw_value(false);
-    timeline.set_increments(10_000.0, 60_000.0);
-    timeline.update_property(&[gtk::accessible::Property::Label("Playback position")]);
-    timeline.set_tooltip_text(Some(
-        "Seek through the track. Left and Right move by ten seconds.",
-    ));
-    let open = gtk::Button::with_mnemonic("_Open…");
-    let play = gtk::Button::with_label("Play");
-    let stop = gtk::Button::with_label("Stop");
-    let previous = gtk::Button::with_label("Previous");
-    let next = gtk::Button::with_label("Next");
-    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    controls.append(&open);
-    controls.append(&play);
-    controls.append(&stop);
-    controls.append(&previous);
-    controls.append(&next);
-
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.set_margin_top(20);
-    content.set_margin_bottom(20);
-    content.set_margin_start(20);
-    content.set_margin_end(20);
-    controls.set_margin_top(8);
-    content.append(&track_name);
-    content.append(&status);
-    content.append(&timeline);
-    content.append(&controls);
-    window.set_child(Some(&content));
-
-    let player = Rc::new(Player {
-        state: RefCell::default(),
-        mpris: RefCell::default(),
-        volume: Arc::new(AtomicU16::new(audio::UNITY_GAIN)),
-        track_name,
-        status,
-        timeline,
-        timeline_timer: RefCell::default(),
-        play,
-        stop,
-        next_action: gio::SimpleAction::new("next", None),
-        previous_action: gio::SimpleAction::new("previous", None),
-    });
-    player.idle("Open audio files to begin");
-    if let Some(connection) = app.dbus_connection() {
-        match mpris::Service::register(connection, &window, &player) {
-            Ok(service) => player.mpris.replace(Some(service)),
-            Err(error) => {
-                eprintln!("Could not start KDE media controls: {error}");
-                None
-            }
-        };
-    }
-    let open_action = gio::SimpleAction::new("open", None);
-    open_action.connect_activate({
-        let player = Rc::downgrade(&player);
-        let window = window.downgrade();
-        move |_, _| {
-            if let (Some(player), Some(window)) = (player.upgrade(), window.upgrade()) {
-                player.choose(&window);
-            }
-        }
-    });
-    window.add_action(&open_action);
-    app.set_accels_for_action("win.open", &["<Control>o"]);
-    open.set_action_name(Some("win.open"));
-    for (action, button, shortcut, navigate) in [
-        (
-            &player.previous_action,
-            &previous,
-            "<Control>Left",
-            Player::previous as fn(&Rc<Player>),
-        ),
-        (&player.next_action, &next, "<Control>Right", Player::next),
-    ] {
-        let player = Rc::downgrade(&player);
-        action.connect_activate(move |_, _| {
-            if let Some(player) = player.upgrade() {
-                navigate(&player);
-            }
-        });
-        window.add_action(action);
-        let name = format!("win.{}", action.name());
-        app.set_accels_for_action(&name, &[shortcut]);
-        button.set_action_name(Some(&name));
-    }
-    player.timeline.connect_map({
-        let player = Rc::downgrade(&player);
-        move |_| {
-            if let Some(player) = player.upgrade() {
-                player.sync_timeline_timer();
-            }
-        }
-    });
-    player.timeline.connect_unmap({
-        let player = Rc::downgrade(&player);
-        move |_| {
-            if let Some(player) = player.upgrade() {
-                player.stop_timeline_timer();
-            }
-        }
-    });
-    window.connect_notify_local(Some("suspended"), {
-        let player = Rc::downgrade(&player);
-        move |_, _| {
-            if let Some(player) = player.upgrade() {
-                player.sync_timeline_timer();
-            }
-        }
-    });
-    player.timeline.connect_change_value({
-        let player = Rc::downgrade(&player);
-        move |_, _, position| {
-            if let Some(player) = player.upgrade()
-                && position.is_finite()
-            {
-                player.seek_to(position.round() as u64);
-            }
-            glib::Propagation::Proceed
-        }
-    });
-    for (name, key, offset) in [
-        ("seek-back", "Left", -10_000),
-        ("seek-forward", "Right", 10_000),
-    ] {
-        let action = gio::SimpleAction::new(name, None);
-        let player = Rc::downgrade(&player);
-        action.connect_activate(move |_, _| {
-            if let Some(player) = player.upgrade() {
-                player.seek_relative(offset);
-            }
-        });
-        window.add_action(&action);
-        app.set_accels_for_action(&format!("win.{name}"), &[key]);
-    }
-    player.play.connect_clicked({
-        let player = Rc::downgrade(&player);
-        move |_| {
-            if let Some(player) = player.upgrade() {
-                player.toggle();
-            }
-        }
-    });
-    player.stop.connect_clicked({
-        let player = Rc::downgrade(&player);
-        move |_| {
-            if let Some(player) = player.upgrade() {
-                player.stop();
-            }
-        }
-    });
-    (window, player)
-}
-
-fn main() -> glib::ExitCode {
-    gtk::gdk::set_allowed_backends("wayland");
-    let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_ui);
-    app.run()
 }
 
 #[cfg(test)]
