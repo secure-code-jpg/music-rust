@@ -1,10 +1,7 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use gtk::{
-    gio,
-    glib::{self, Variant, variant::ObjectPath},
-    prelude::*,
-};
+use gio::prelude::*;
+use glib::{Variant, variant::ObjectPath};
 
 use crate::{
     APP_ID, Player,
@@ -30,7 +27,6 @@ pub struct Service {
 impl Service {
     pub fn register(
         connection: gio::DBusConnection,
-        window: &gtk::ApplicationWindow,
         player: &Rc<Player>,
     ) -> Result<Self, glib::Error> {
         let node = gio::DBusNodeInfo::for_xml(include_str!("mpris.xml"))?;
@@ -39,22 +35,11 @@ impl Service {
             .lookup_interface(PLAYER)
             .expect("MPRIS player interface");
 
-        let window = window.downgrade();
         let root = connection
             .register_object(PATH, &root_interface)
-            .method_call(move |_, _, _, _, method, _, call| {
-                if method == "Raise" {
-                    if let Some(window) = window.upgrade() {
-                        window.present();
-                    }
-                    call.return_value(None);
-                } else {
-                    unsupported(call);
-                }
-            })
+            .method_call(|_, _, _, _, _, _, call| unsupported(call))
             .property(|_, _, _, _, name| match name {
-                "CanRaise" => true.to_variant(),
-                "CanQuit" | "HasTrackList" => false.to_variant(),
+                "CanRaise" | "CanQuit" | "HasTrackList" => false.to_variant(),
                 "Identity" => "Plain Music".to_variant(),
                 "DesktopEntry" => APP_ID.to_variant(),
                 "SupportedUriSchemes" | "SupportedMimeTypes" => Vec::<String>::new().to_variant(),
@@ -249,7 +234,7 @@ fn properties(player: Option<&Player>) -> Properties {
         let state = player.state.borrow();
         if state.track.is_some() {
             metadata.insert("mpris:trackid", track_path(state.track_number).to_variant());
-            metadata.insert("xesam:title", player.track_name.text().to_variant());
+            metadata.insert("xesam:title", state.track.as_deref().map(crate::display_name).unwrap_or_default().to_variant());
             if let Some(duration) = state.duration_ms {
                 metadata.insert("mpris:length", micros(duration).to_variant());
             }
