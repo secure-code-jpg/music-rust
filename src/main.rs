@@ -23,7 +23,7 @@ use audio::{Mode, Session};
 
 const APP_ID: &str = "io.github.secure_code_jpg.PlainMusic";
 
-const MAX_SELECTION_ITEMS: u32 = 4096;
+const MAX_SELECTION_ITEMS: u32 = 2048;
 const MAX_QUEUE_PATH_BYTES: usize = 4 * 1024 * 1024;
 
 enum PendingPlayback {
@@ -48,7 +48,7 @@ impl State {
     fn replace_queue(&mut self, files: &gio::ListModel) -> Result<(), &'static str> {
         let count = files.n_items();
         if count > MAX_SELECTION_ITEMS {
-            return Err("Choose at most 4,096 files at a time.");
+            return Err("Choose at most 2,048 files at a time.");
         }
 
         let mut paths = Vec::new();
