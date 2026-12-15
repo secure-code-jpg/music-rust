@@ -1,15 +1,11 @@
 use super::*;
 
 #[test]
-#[ignore = "requires a Wayland display and a private session bus"]
+#[ignore = "requires a private session bus"]
 fn timeline_follows_visibility_and_session_replacement() {
-    gtk::gdk::set_allowed_backends("wayland");
-    gtk::init().unwrap();
-    let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.register(gio::Cancellable::NONE).unwrap();
-    let (window, player) = create_window(&app);
-    assert!(player.mpris.borrow().is_some());
-    window.present();
+    let player = Player::new(egui::Context::default(), Arc::new(Mutex::new(View::default())));
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
+    player.mpris.replace(Some(mpris::Service::register(bus.clone(), &player).unwrap()));
 
     let mut state = player.state.borrow_mut();
     state.queue = vec!["first.wav".into(), "second.wav".into()];
@@ -17,7 +13,6 @@ fn timeline_follows_visibility_and_session_replacement() {
     state.session = Some(Session::test_track(Mode::Playing));
     drop(state);
 
-    let bus = app.dbus_connection().unwrap();
     let call = |interface: &str, method: &str, args: glib::Variant| {
         glib::MainContext::default()
             .block_on(bus.call_future(
@@ -59,12 +54,12 @@ fn timeline_follows_visibility_and_session_replacement() {
         let active = timer_id().unwrap();
         player.sync_timeline_timer();
         assert_eq!(timer_id(), Some(active));
-        window.set_visible(false);
+        player.set_visible(false);
         assert!(timer_id().is_none());
         player.pause();
         player.play();
         assert!(timer_id().is_none());
-        window.present();
+        player.set_visible(true);
     }
     player.pause();
     assert!(timer_id().is_none());
@@ -76,5 +71,5 @@ fn timeline_follows_visibility_and_session_replacement() {
     assert!(timer_id().is_none());
     call(interface, "Stop", ().to_variant());
     assert!(timer_id().is_none());
-    window.close();
+    player.set_visible(false);
 }
