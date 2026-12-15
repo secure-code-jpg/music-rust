@@ -7,7 +7,6 @@ finish-args:
   - --no-inherit-permissions
   - --socket=wayland
   - --socket=pulseaudio
-  - --device=dri
   - --env=GSK_RENDERER=cairo
 build-options:
   # Flatpak searches /app/lib for bundled libraries and pkg-config metadata.
