@@ -234,7 +234,7 @@ impl Player {
         }
         self.refresh_progress();
         let player = Rc::downgrade(self);
-        let timer = glib::timeout_add_local(Duration::from_millis(100), move || {
+        let timer = glib::timeout_add_local(Duration::from_millis(200), move || {
             let Some(player) = player.upgrade() else {
                 return glib::ControlFlow::Break;
             };
