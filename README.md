@@ -19,13 +19,9 @@ flatpak install --user ./PlainMusic.flatpak
 flatpak run io.github.secure_code_jpg.PlainMusic
 ```
 
-The Flatpak requests the Wayland and PulseAudio sockets plus DRI GPU access. It uses the system file chooser portal for selected files and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
+The Flatpak requests the Wayland and PulseAudio sockets without direct GPU device access. It uses the system file chooser portal for selected files and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
 
-The Flatpak uses Cairo for its controls and timeline. To try hardware-accelerated rendering, select GTK’s OpenGL renderer.
-
-```sh
-flatpak run --env=GSK_RENDERER=gl io.github.secure_code_jpg.PlainMusic
-```
+The Flatpak uses Cairo software rendering for its controls and timeline. The playback timeline refreshes at 5 Hz (every 200 ms) while playing and visible; this does not change audio playback timing.
 
 ## Build the Flatpak
 
@@ -60,7 +56,7 @@ The manifest targets KDE Platform and SDK 6.11 and bundles checksummed GTK, GLib
 
 ## Native build
 
-Install the GTK 4.24 and PulseAudio development libraries, then build with `cargo build --locked --release --bins`. Run `./target/release/plain-music` in a Wayland session. Keep `plain-music-decoder` alongside the player executable. Playback requires PulseAudio or PipeWire's PulseAudio compatibility service.
+Install the GTK 4.24 and PulseAudio development libraries, then build with `cargo build --locked --release --bins`. Run `GSK_RENDERER=cairo ./target/release/plain-music` in a Wayland session to use the same software renderer as the Flatpak. Keep `plain-music-decoder` alongside the player executable. Playback requires PulseAudio or PipeWire's PulseAudio compatibility service.
 
 Run `cargo audit` to check the locked Rust dependencies against RustSec. PulseAudio comes from the KDE runtime in the Flatpak, and the manifest pins the bundled interface libraries.
 
