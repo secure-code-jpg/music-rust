@@ -8,7 +8,7 @@ The media keys and Media Player widget control play, pause, resume, stop, and tr
 
 Use the timeline or DE Media Player widget to seek through a track with a known duration. Press Left or Right in Plain Music to move ten seconds at a time.
 
-The application and decoder are written in Rust. GTK provides the interface and PulseAudio handles audio output. A separate decoder process reads the selected audio file and streams PCM one packet at a time. Before probing the file, the decoder restricts itself to its file and pipe descriptors with Linux seccomp and caps its address space at 256 MiB. The player validates its replies and stops the track if the decoder exits or exceeds a response deadline.
+The application and decoder are written in Rust. egui provides the interface, a CPU software rasterizer writes pixels to a Wayland shared-memory surface, and PulseAudio handles audio output. GIO/GLib provide MPRIS and asynchronous playback dispatch. A separate decoder process reads the selected audio file and streams PCM one packet at a time. Before probing the file, the decoder restricts itself to its file and pipe descriptors with Linux seccomp and caps its address space at 256 MiB. The player validates its replies and stops the track if the decoder exits or exceeds a response deadline.
 
 ## Flatpak 
 
@@ -21,7 +21,7 @@ flatpak run io.github.secure_code_jpg.PlainMusic
 
 The Flatpak requests the Wayland and PulseAudio sockets without direct GPU device access. It uses the system file chooser portal for selected files and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
 
-The Flatpak uses Cairo software rendering for its controls and timeline. The playback timeline refreshes at 5 Hz (every 200 ms) while playing and visible; this does not change audio playback timing.
+The Flatpak uses egui with CPU software rendering for its controls and timeline; it does not use OpenGL or Vulkan. The playback timeline refreshes at 5 Hz (every 200 ms) while playing and visible; this does not change audio playback timing.
 
 ## Build the Flatpak
 
@@ -52,11 +52,11 @@ flatpak install --user ./dist/PlainMusic.flatpak
 
 This builds against the Flatpak SDK rather than the host's GTK libraries. The GitHub workflow additionally installs the generated bundle and checks both executables for unresolved shared-library dependencies before uploading it.
 
-The manifest targets KDE Platform and SDK 6.11 and bundles checksummed GTK, GLib, and Pango releases. It pins Rust 1.100.1 for x86-64 and AArch64. The build script vendors the locked crates so Cargo can compile offline inside the build sandbox.
+The manifest targets KDE Platform and SDK 6.11 and bundles a checksummed GLib release. It pins Rust 1.100.1 for x86-64 and AArch64. The build script vendors the locked crates so Cargo can compile offline inside the build sandbox.
 
 ## Native build
 
-Install the GTK 4.24 and PulseAudio development libraries, then build with `cargo build --locked --release --bins`. Run `GSK_RENDERER=cairo ./target/release/plain-music` in a Wayland session to use the same software renderer as the Flatpak. Keep `plain-music-decoder` alongside the player executable. Playback requires PulseAudio or PipeWire's PulseAudio compatibility service.
+Install the GLib, Wayland, xkbcommon and PulseAudio development libraries, then build with `cargo build --locked --release --bins`. Run `./target/release/plain-music` in a Wayland session with an XDG desktop file chooser portal. Keep `plain-music-decoder` alongside the player executable. Playback requires PulseAudio or PipeWire's PulseAudio compatibility service.
 
 Run `cargo audit` to check the locked Rust dependencies against RustSec. PulseAudio comes from the KDE runtime in the Flatpak, and the manifest pins the bundled interface libraries.
 
@@ -64,7 +64,7 @@ Run `cargo audit` to check the locked Rust dependencies against RustSec. PulseAu
 
 Run the default suite with `cargo test --locked --all-targets`. Two opt-in tests exercise desktop services separately.
 
-In a Wayland session, run the GTK timer and MPRIS checks on a private D-Bus session.
+Run the player visibility/timer and MPRIS checks on a private D-Bus session.
 
 ```sh
 dbus-run-session -- cargo test --locked --bin plain-music desktop_tests -- --ignored
