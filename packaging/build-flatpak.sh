@@ -12,13 +12,19 @@ cp Cargo.toml Cargo.lock LICENSE "$stage/source/"
 cp -R src packaging "$stage/source/"
 cp "packaging/$app_id.yml" "$stage/"
 cargo vendor --locked --versioned-dirs "$stage/source/vendor" > /dev/null
-for crate in "$stage"/source/vendor/*; do
-    for notice in "$crate"/LICENSE* "$crate"/COPYING* "$crate"/NOTICE*; do
+# Cargo resolves every target in the lockfile. Only ship notices for the
+# dependency graph of the native Linux build.
+cargo tree --locked --edges normal,build --prefix none --format '{p}' > "$stage/tree"
+awk 'NR > 1 {print $1 "-" substr($2, 2)}' "$stage/tree" | sort -u > "$stage/crates"
+while IFS= read -r package; do
+    crate="$stage/source/vendor/$package"
+    test -d "$crate"
+    for notice in "$crate"/LICENSE* "$crate"/COPYING* "$crate"/NOTICE* "$crate"/fonts/*.txt; do
         if [ -f "$notice" ]; then
             install -Dm644 "$notice" "$stage/source/dependency-licenses/${crate##*/}/${notice##*/}"
         fi
     done
-done
+done < "$stage/crates"
 cat > "$stage/source/.cargo/config.toml" <<'CONFIG'
 [source.crates-io]
 replace-with = "vendored-sources"
