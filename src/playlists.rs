@@ -5,6 +5,7 @@ use egui::{Button, Key, TextEdit, Ui, vec2};
 use gio::glib;
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use std::{
+    collections::BTreeSet,
     fs::{DirBuilder, File},
     io::{self, Read, Write},
     os::unix::{
@@ -146,6 +147,26 @@ impl Store {
             .map_err(|_| "Playlist saved but directory sync failed.")
     }
 
+    fn rename(&self, old: &str, new: &str) -> Result<()> {
+        let old = filename(old)?;
+        let new = filename(new)?;
+        fs::renameat_with(&self.0, &old, &self.0, &new, RenameFlags::NOREPLACE)
+            .map_err(|_| "Rename failed. Check the name and try again.")?;
+        self.0.sync_all().map_err(|_| "Renamed but sync failed.")
+    }
+
+    fn delete(&self, names: &BTreeSet<String>) -> Result<()> {
+        // Only unlink private playlist entries. Never follow paths in their contents.
+        let mut result = Ok(());
+        for name in names {
+            if fs::unlinkat(&self.0, filename(name)?, AtFlags::empty()).is_err() {
+                result = Err("Could not delete all selected playlists.");
+            }
+        }
+        self.0.sync_all().map_err(|_| "Deleted but sync failed.")?;
+        result
+    }
+
     pub(super) fn read(&self, name: &str) -> Result<Vec<u8>> {
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         let file = File::from(
@@ -182,9 +203,60 @@ pub(super) fn paths(bytes: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
         .map(|b| PathBuf::from(std::ffi::OsStr::from_bytes(b)))
 }
 
+enum Action {
+    Refresh,
+    Save(String, bool, Arc<Vec<PathBuf>>),
+    Rename(String, String),
+    Delete(BTreeSet<String>),
+}
+
+#[derive(Default)]
+struct Selection {
+    names: BTreeSet<String>,
+    rename: Option<String>,
+    confirming: bool,
+}
+
+impl Selection {
+    fn controls(&mut self, ui: &mut Ui) -> Option<Action> {
+        let count = self.names.len();
+        if self.confirming {
+            ui.label(format!("Delete {count} from app?"));
+            if ui.button("Delete").clicked() {
+                return Some(Action::Delete(self.names.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                self.confirming = false;
+            }
+        } else if let Some(draft) = &mut self.rename {
+            let width = (ui.available_width() - 126.0).max(0.0);
+            ui.add_sized([width, 26.0], TextEdit::singleline(draft).char_limit(96));
+            let new = draft.trim();
+            let valid = valid_name(new) && !self.names.contains(new);
+            if ui.add_enabled(valid, Button::new("Rename")).clicked()
+                && let Some(old) = self.names.first()
+            {
+                return Some(Action::Rename(old.clone(), new.to_owned()));
+            }
+            if ui.button("Cancel").clicked() {
+                self.rename = None;
+            }
+        } else if count > 0 {
+            if count == 1 && ui.button("Rename").clicked() {
+                self.rename = self.names.first().cloned();
+            }
+            if ui.button(format!("Delete ({count})")).clicked() {
+                self.confirming = true;
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     queue_view: bool,
+    selection: Option<Selection>,
     names: Vec<String>,
     name: String,
     message: Option<&'static str>,
@@ -196,20 +268,23 @@ impl Player {
             return;
         }
         self.playlists.replace(Some(Panel::default()));
-        self.update_playlists(None);
+        self.update_playlists(Action::Refresh);
     }
 
-    fn update_playlists(self: &Rc<Self>, save: Option<(String, bool)>) {
-        let save =
-            save.map(|(name, replace)| (name, replace, Arc::clone(&self.state.borrow().queue)));
+    fn update_playlists(self: &Rc<Self>, action: Action) {
         self.storage_busy.set(true);
         let task = gio::spawn_blocking(move || {
             let store = Store::open()?;
-            let saved = save.is_some();
-            if let Some((name, replace, paths)) = save {
-                store.save(&name, &paths, replace)?;
-            }
-            Ok((store.names()?, saved))
+            let result = match action {
+                Action::Refresh => Ok(None),
+                Action::Save(name, replace, paths) => {
+                    store.save(&name, &paths, replace).map(|()| Some("Saved"))
+                }
+                Action::Rename(old, new) => store.rename(&old, &new).map(|()| Some("Renamed")),
+                Action::Delete(names) => store.delete(&names).map(|()| Some("Deleted")),
+            };
+            // Refresh even after partial deletion or a directory sync failure.
+            Ok((store.names()?, result))
         });
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
@@ -218,12 +293,13 @@ impl Player {
             player.storage_busy.set(false);
             if let Some(panel) = player.playlists.borrow_mut().as_mut() {
                 match result {
-                    Ok((names, saved)) => {
+                    Ok((names, result)) => {
                         panel.names = names;
-                        if saved {
+                        if result.is_ok() && panel.selection.is_none() {
                             panel.name.clear();
-                            panel.message = Some("Saved");
                         }
+                        panel.selection = None;
+                        panel.message = result.unwrap_or_else(Some);
                     }
                     Err(message) => panel.message = Some(message),
                 }
@@ -264,7 +340,7 @@ impl Player {
     pub(super) fn playlist_controls(self: &Rc<Self>, ui: &mut Ui) {
         let mut close = ui.input(|i| i.key_pressed(Key::Escape));
         let mut open = None;
-        let mut save = None;
+        let mut action = None;
         let mut play = None;
         egui::Frame::NONE.inner_margin(14).show(ui, |ui| {
             let mut panel = self.playlists.borrow_mut();
@@ -289,7 +365,24 @@ impl Player {
                 play = self.queue_rows(ui);
                 return;
             }
-            if !self.state.borrow().queue.is_empty() {
+            if !panel.names.is_empty() && !self.busy() {
+                ui.horizontal(|ui| {
+                    if let Some(selection) = &mut panel.selection {
+                        if selection.rename.is_none()
+                            && !selection.confirming
+                            && ui.button("Done").clicked()
+                        {
+                            panel.selection = None;
+                        } else {
+                            action = selection.controls(ui);
+                        }
+                    } else if ui.button("Select").clicked() {
+                        panel.message = None;
+                        panel.selection = Some(Selection::default());
+                    }
+                });
+            }
+            if panel.selection.is_none() && !self.state.borrow().queue.is_empty() {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 86.0).max(0.0);
                     if ui
@@ -313,7 +406,11 @@ impl Player {
                         )
                         .clicked()
                     {
-                        save = Some((name.to_owned(), replace));
+                        action = Some(Action::Save(
+                            name.to_owned(),
+                            replace,
+                            Arc::clone(&self.state.borrow().queue),
+                        ));
                     }
                 });
                 ui.add_space(5.0);
@@ -323,16 +420,26 @@ impl Player {
             }
             egui::ScrollArea::vertical().show_rows(ui, 24.0, panel.names.len(), |ui, range| {
                 for name in &panel.names[range] {
+                    let selection = panel.selection.as_ref();
+                    let selected = selection.is_some_and(|s| s.names.contains(name));
+                    let locked = selection.is_some_and(|s| s.confirming || s.rename.is_some());
                     if ui
                         .add_enabled(
-                            !self.busy(),
+                            !self.busy() && !locked,
                             Button::new(name.as_str())
+                                .selected(selected)
                                 .truncate()
                                 .min_size(vec2(ui.available_width(), 24.0)),
                         )
                         .clicked()
                     {
-                        open = Some(name.clone());
+                        if let Some(selection) = &mut panel.selection {
+                            if !selection.names.remove(name) {
+                                selection.names.insert(name.clone());
+                            }
+                        } else {
+                            open = Some(name.clone());
+                        }
                     }
                 }
             });
@@ -345,8 +452,8 @@ impl Player {
                 self.navigate(index, Some(crate::Mode::Playing));
             }
             self.redraw();
-        } else if save.is_some() {
-            self.update_playlists(save);
+        } else if let Some(action) = action {
+            self.update_playlists(action);
         }
     }
 }
@@ -355,6 +462,29 @@ impl Player {
 mod tests {
     use super::*;
     use std::{fs as stdfs, os::unix::fs::symlink};
+
+    #[test]
+    fn managing_playlists_preserves_tracks_and_existing_names() {
+        let root = std::env::temp_dir().join(format!("plain-music-{}", glib::uuid_string_random()));
+        let store = Store::at(&root).unwrap();
+        let track = root.join("track.mp3");
+        stdfs::write(&track, b"music").unwrap();
+        store.save("A", std::slice::from_ref(&track), false).unwrap();
+        store
+            .save("B", &[PathBuf::from("/other.mp3")], false)
+            .unwrap();
+        assert!(store.rename("A", "B").is_err());
+        assert!(store.rename("A", "../escape").is_err());
+        store.rename("A", "C").unwrap();
+        assert_eq!(store.names().unwrap(), ["B", "C"]);
+        assert_eq!(paths(&store.read("C").unwrap()).next(), Some(track.clone()));
+        store
+            .delete(&BTreeSet::from(["B".into(), "C".into()]))
+            .unwrap();
+        assert!(store.names().unwrap().is_empty());
+        assert_eq!(stdfs::read(track).unwrap(), b"music");
+        stdfs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn private_round_trip_preserves_duplicates_and_rejects_unsafe_files() {
