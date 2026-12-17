@@ -4,13 +4,19 @@ Plain Music is a minimal Wayland music player. It plays local MP3, FLAC, Ogg Vor
 
 Choose up to 2,048 files at a time. If a selection exceeds this limit or needs more than 4 MiB for local paths, Plain Music keeps the current queue and playback unchanged.
 
-The media keys and Media Player widget control play, pause, resume, stop, and track navigation through MPRIS. Use Previous or Ctrl+Left to go back one song, and Next or Ctrl+Right to go forward. Going back keeps the upcoming songs in the queue. Stop keeps the remaining queue available. If a track fails, use Next to continue.
+The media keys and Media Player widget control play, pause, resume, stop, and track navigation through MPRIS. Use Previous or Ctrl+Left to go back one song, and Next or Ctrl+Right to go forward. Going back keeps the upcoming songs in the queue. Stop keeps the remaining queue available.
 
 Use the timeline or DE Media Player widget to seek through a track with a known duration. Press Left or Right in Plain Music to move ten seconds at a time.
 
 The application and decoder are written in Rust. [egui](https://github.com/emilk/egui) provides the interface and PulseAudio handles audio output. A separate decoder process reads the selected audio file and streams PCM one packet at a time. Before probing the file, the decoder restricts itself to its file and pipe descriptors with Linux seccomp and caps its address space at 256 MiB. The player validates its replies and stops the track if the decoder exits or exceeds a response deadline.
 
-## Flatpak 
+## Saved playlists
+
+Choose **Playlists**, enter a name and click **Save**. This saves the entire queue, including played tracks and duplicates, in its original order. Enter an existing name to **Replace** it. To reopen a playlist and play it from the beginning, click its name. Plain Music always starts with an empty queue.
+
+Plain Music stores up to 128 playlists in `$XDG_DATA_HOME/io.github.secure_code_jpg.PlainMusic/playlists/` (by default under `~/.local/share` outside Flatpak). Names can be up to 96 UTF-8 bytes. Each file contains local paths, including any paths granted by the Flatpak portal. A playlist cannot renew revoked access. If a track is missing or inaccessible, use **Next** then **Play** to continue, or select the files again with **Open** and replace the playlist.
+
+## Flatpak
 
 With Flathub configured, run the following from the directory containing the bundle. Plasma shows Plain Music under Multimedia.
 
