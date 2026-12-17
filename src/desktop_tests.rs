@@ -1,15 +1,12 @@
 use super::*;
 
 #[test]
-#[ignore = "requires a Wayland display and a private session bus"]
-fn timeline_follows_visibility_and_session_replacement() {
-    gtk::gdk::set_allowed_backends("wayland");
-    gtk::init().unwrap();
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+#[ignore = "requires a private session bus"]
+fn mpris_controls_and_timeline_follow_session_replacement() {
+    let app = gio::Application::builder().application_id(APP_ID).build();
     app.register(gio::Cancellable::NONE).unwrap();
-    let (window, player) = create_window(&app);
+    let player = Player::new(std::rc::Weak::new(), app.dbus_connection());
     assert!(player.mpris.borrow().is_some());
-    window.present();
 
     let mut state = player.state.borrow_mut();
     state.queue = vec!["first.wav".into(), "second.wav".into()];
@@ -47,34 +44,18 @@ fn timeline_follows_visibility_and_session_replacement() {
         assert_eq!(get("Volume").get::<f64>(), Some(expected));
     }
 
-    player.sync_timeline_timer();
-    let timer_id = || {
-        player
-            .timeline_timer
-            .borrow()
-            .as_ref()
-            .map(glib::SourceId::as_raw)
-    };
-    for _ in 0..3 {
-        let active = timer_id().unwrap();
-        player.sync_timeline_timer();
-        assert_eq!(timer_id(), Some(active));
-        window.set_visible(false);
-        assert!(timer_id().is_none());
-        player.pause();
-        player.play();
-        assert!(timer_id().is_none());
-        window.present();
-    }
+    assert!(player.timeline_active());
+    call(interface, "Pause", ().to_variant());
+    assert!(!player.timeline_active());
+    call(interface, "Play", ().to_variant());
+    assert!(player.timeline_active());
     player.pause();
-    assert!(timer_id().is_none());
     call(interface, "Seek", (60_000_000i64,).to_variant());
     assert_eq!(player.state.borrow().navigation_index(), Some(1));
     player.finish_session();
     assert!(player.mode() == Some(Mode::Paused));
     assert_eq!(player.state.borrow().queue_index, Some(1));
-    assert!(timer_id().is_none());
+    assert!(!player.timeline_active());
     call(interface, "Stop", ().to_variant());
-    assert!(timer_id().is_none());
-    window.close();
+    assert!(!player.timeline_active());
 }

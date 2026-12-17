@@ -1,7 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use gtk::{
-    gio,
+use gio::{
     glib::{self, Variant, variant::ObjectPath},
     prelude::*,
 };
@@ -30,7 +29,6 @@ pub struct Service {
 impl Service {
     pub fn register(
         connection: gio::DBusConnection,
-        window: &gtk::ApplicationWindow,
         player: &Rc<Player>,
     ) -> Result<Self, glib::Error> {
         let node = gio::DBusNodeInfo::for_xml(include_str!("mpris.xml"))?;
@@ -39,13 +37,13 @@ impl Service {
             .lookup_interface(PLAYER)
             .expect("MPRIS player interface");
 
-        let window = window.downgrade();
+        let root_player = Rc::downgrade(player);
         let root = connection
             .register_object(PATH, &root_interface)
             .method_call(move |_, _, _, _, method, _, call| {
                 if method == "Raise" {
-                    if let Some(window) = window.upgrade() {
-                        window.present();
+                    if let Some(player) = root_player.upgrade() {
+                        player.raise();
                     }
                     call.return_value(None);
                 } else {
@@ -249,7 +247,10 @@ fn properties(player: Option<&Player>) -> Properties {
         let state = player.state.borrow();
         if state.track.is_some() {
             metadata.insert("mpris:trackid", track_path(state.track_number).to_variant());
-            metadata.insert("xesam:title", player.track_name.text().to_variant());
+            metadata.insert(
+                "xesam:title",
+                player.track_name.borrow().as_str().to_variant(),
+            );
             if let Some(duration) = state.duration_ms {
                 metadata.insert("mpris:length", micros(duration).to_variant());
             }
