@@ -261,7 +261,7 @@ fn open_track(path: &Path) -> Result<File, &'static str> {
     // Pin and inspect the file before opening it for I/O. Reopening its descriptor
     // keeps a path change from replacing the checked file with a device or FIFO.
     let entry = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, FileMode::empty())
-        .map_err(|_| "Could not open this file.")?;
+        .map_err(|_| "File missing or access lost. Reopen it or use Next.")?;
     let metadata = fstat(&entry).map_err(|_| "Could not inspect this file.")?;
     if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
         return Err("Choose a regular audio file.");
@@ -272,7 +272,7 @@ fn open_track(path: &Path) -> Result<File, &'static str> {
         FileMode::empty(),
     )
     .map(File::from)
-    .map_err(|_| "Could not open this file.")
+    .map_err(|_| "File missing or access lost. Reopen it or use Next.")
 }
 
 fn play(

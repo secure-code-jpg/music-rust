@@ -5,7 +5,9 @@ mod decoder_protocol;
 #[cfg(test)]
 mod desktop_tests;
 mod mpris;
+mod playlists;
 mod portal;
+mod queue;
 mod render;
 mod ui;
 
@@ -19,7 +21,7 @@ use std::{
     },
 };
 
-use gio::{glib, prelude::*};
+use gio::glib;
 use winit::window::{UserAttentionType, Window};
 
 use audio::{Mode, Session};
@@ -38,7 +40,7 @@ enum PendingPlayback {
 struct State {
     track: Option<PathBuf>,
     track_number: u64,
-    queue: Vec<PathBuf>,
+    queue: Arc<Vec<PathBuf>>,
     queue_index: Option<usize>,
     pending: Option<PendingPlayback>,
     session: Option<Session>,
@@ -46,36 +48,6 @@ struct State {
 }
 
 impl State {
-    fn replace_queue(&mut self, uris: &glib::Variant) -> Result<(), &'static str> {
-        let count = uris.n_children();
-        if count > MAX_SELECTION_ITEMS {
-            return Err("Choose at most 2,048 files at a time.");
-        }
-
-        let mut paths = Vec::new();
-        paths
-            .try_reserve_exact(count)
-            .map_err(|_| "Not enough memory for this selection. Choose fewer files.")?;
-        let mut remaining = MAX_QUEUE_PATH_BYTES;
-        for value in uris.iter() {
-            let uri = value.str().ok_or("Could not read the file selection.")?;
-            let Some(path) = gio::File::for_uri(uri).path() else {
-                continue;
-            };
-            remaining = remaining
-                .checked_sub(path.capacity())
-                .ok_or("The selected paths exceed 4 MiB. Choose fewer files.")?;
-            paths.push(path);
-        }
-        if paths.is_empty() {
-            return Err("Choose audio files stored on this device.");
-        }
-
-        self.queue = paths;
-        self.queue_index = None;
-        Ok(())
-    }
-
     // Controls follow the destination while the outgoing worker shuts down.
     fn mode(&self) -> Option<Mode> {
         match self.pending {
@@ -173,6 +145,8 @@ struct Player {
     status: Cell<&'static str>,
     error: Cell<Option<&'static str>>,
     chooser: RefCell<Option<portal::Request>>,
+    job: Cell<queue::Job>,
+    playlists: RefCell<Option<playlists::Panel>>,
 }
 
 impl Player {
@@ -186,6 +160,8 @@ impl Player {
             status: Cell::new("Open audio files to begin"),
             error: Cell::default(),
             chooser: RefCell::default(),
+            job: Cell::default(),
+            playlists: RefCell::default(),
         });
         if let Some(bus) = bus {
             match mpris::Service::register(bus, &player) {
@@ -321,6 +297,9 @@ impl Player {
     }
 
     fn stop(&self) {
+        if self.job.get() == queue::Job::Opening {
+            self.job.set(queue::Job::Cancelled);
+        }
         self.state.borrow_mut().stop();
         self.refresh();
     }
@@ -347,6 +326,11 @@ impl Player {
     }
 
     fn finish_session(self: &Rc<Self>) {
+        // A short first track can end before the rest of its queue arrives.
+        if self.job.get() == queue::Job::Tail {
+            self.job.set(queue::Job::Finishing);
+            return;
+        }
         let mut state = self.state.borrow_mut();
         let Some(session) = state.session.take() else {
             return;
@@ -481,9 +465,11 @@ mod tests {
 
     fn second_track(mode: Option<Mode>) -> State {
         State {
-            queue: ["first", "second", "third", "fourth"]
-                .map(PathBuf::from)
-                .into(),
+            queue: Arc::new(
+                ["first", "second", "third", "fourth"]
+                    .map(PathBuf::from)
+                    .into(),
+            ),
             queue_index: Some(1),
             track: Some("second".into()),
             session: mode.map(Session::without_worker),
@@ -517,43 +503,6 @@ mod tests {
         state.stop();
         assert_eq!(state.navigation_index(), Some(1));
         assert_eq!(state.queued(), 2);
-    }
-
-    #[test]
-    fn selection_keeps_local_paths_in_order() {
-        let mut state = State::default();
-        let remote = "https://example.invalid/remote.wav";
-        assert!(
-            state
-                .replace_queue(&Vec::<String>::new().to_variant())
-                .is_err()
-        );
-        assert!(
-            state
-                .replace_queue(&[remote].as_slice().to_variant())
-                .is_err()
-        );
-        let uris = ["file:///one.wav", remote, "file:///two.wav"];
-        state.replace_queue(&uris.as_slice().to_variant()).unwrap();
-        assert_eq!(state.queue, [Path::new("/one.wav"), Path::new("/two.wav")]);
-    }
-
-    #[test]
-    fn oversized_selection_preserves_playback_and_queue() {
-        let mut files = vec!["file:///track.wav"; MAX_SELECTION_ITEMS];
-        let mut state = State::default();
-        state.replace_queue(&files.to_variant()).unwrap();
-        assert_eq!(state.queue.len(), MAX_SELECTION_ITEMS);
-
-        let mut playing = second_track(Some(Mode::Playing));
-        files.push("https://example.invalid/remote.wav");
-        assert!(playing.replace_queue(&files.to_variant()).is_err());
-        let long_path = format!("file://{}", "/directory".repeat(210));
-        let paths = vec![long_path.as_str(); MAX_SELECTION_ITEMS];
-        assert!(playing.replace_queue(&paths.to_variant()).is_err());
-        assert_eq!(playing.queue.len(), 4);
-        assert_eq!(playing.queue_index, Some(1));
-        assert!(playing.mode() == Some(Mode::Playing));
     }
 
     #[test]

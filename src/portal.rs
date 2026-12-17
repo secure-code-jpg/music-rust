@@ -7,7 +7,7 @@ use gio::{
     prelude::*,
 };
 
-use crate::{MAX_QUEUE_PATH_BYTES, Mode, Player};
+use crate::{MAX_QUEUE_PATH_BYTES, Player, queue::Source};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
@@ -20,7 +20,7 @@ pub(super) struct Request {
 
 impl Player {
     pub(super) fn choose(self: &Rc<Self>, bus: Option<&gio::DBusConnection>) {
-        if self.chooser.borrow().is_some() {
+        if self.busy() {
             return;
         }
         self.error.set(None);
@@ -107,15 +107,13 @@ impl Player {
             return;
         }
         self.chooser.take();
-        match self.accept_selection(response) {
-            Ok(true) => self.navigate(0, Some(Mode::Playing)),
-            Ok(false) => {}
-            Err(message) => self.error.set(Some(message)),
+        if let Err(message) = self.accept_selection(response) {
+            self.error.set(Some(message));
         }
         self.redraw();
     }
 
-    fn accept_selection(&self, response: &Variant) -> Result<bool, &'static str> {
+    fn accept_selection(self: &Rc<Self>, response: &Variant) -> Result<(), &'static str> {
         // Allow percent-encoding and portal metadata, but bound the dictionary
         // before converting it and iterate URIs without allocating a second list.
         if response.size() > 4 * MAX_QUEUE_PATH_BYTES {
@@ -123,14 +121,14 @@ impl Player {
         }
         let (code, results) = response.get::<(u32, VariantDict)>().ok_or(FAILED)?;
         match code {
-            1 => return Ok(false),
+            1 => return Ok(()),
             0 => {}
             _ => return Err(FAILED),
         }
         let uris = results
             .lookup_value("uris", Some(glib::VariantTy::STRING_ARRAY))
             .ok_or(FAILED)?;
-        self.state.borrow_mut().replace_queue(&uris)?;
-        Ok(true)
+        self.load(Source::Picker(uris));
+        Ok(())
     }
 }

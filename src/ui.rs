@@ -219,10 +219,16 @@ impl Drop for View {
 impl Player {
     pub(super) fn timeline_active(&self) -> bool {
         let state = self.state.borrow();
-        state.pending.is_none() && state.mode() == Some(Mode::Playing)
+        self.playlists.borrow().is_none()
+            && state.pending.is_none()
+            && state.mode() == Some(Mode::Playing)
     }
 
     fn controls(self: &Rc<Self>, ui: &mut Ui, bus: Option<&gio::DBusConnection>) {
+        if self.playlists.borrow().is_some() {
+            self.playlist_controls(ui);
+            return;
+        }
         let pressed = |mods, key| ui.input_mut(|i| i.consume_key(mods, key));
         if pressed(Modifiers::CTRL, Key::O) || pressed(Modifiers::ALT, Key::O) {
             self.choose(bus);
@@ -241,7 +247,7 @@ impl Player {
             ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
             ui.add_space(((ui.available_height() - 125.0) * 0.5).max(0.0));
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 86.0).max(0.0);
+                let width = (ui.available_width() - 158.0).max(0.0);
                 ui.allocate_ui_with_layout(
                     vec2(width, 30.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -255,7 +261,19 @@ impl Player {
                     },
                 );
                 if ui
-                    .add_sized([78.0, 30.0], Button::new("Open…"))
+                    .add_enabled(
+                        !self.busy(),
+                        Button::new("Playlists").min_size(vec2(78.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    self.show_playlists();
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy(),
+                        Button::new("Open…").min_size(vec2(64.0, 30.0)),
+                    )
                     .on_hover_text("Open audio files (Ctrl+O)")
                     .clicked()
                 {
