@@ -385,27 +385,23 @@ impl Player {
             if panel.selection.is_none() && !self.state.borrow().queue.is_empty() {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 86.0).max(0.0);
-                    if ui
-                        .add_sized(
-                            [width, 26.0],
-                            TextEdit::singleline(&mut panel.name)
-                                .hint_text("Name this queue")
-                                .char_limit(96),
-                        )
-                        .changed()
-                    {
+                    let field = ui.add_sized(
+                        [width, 26.0],
+                        TextEdit::singleline(&mut panel.name)
+                            .hint_text("Name this queue")
+                            .char_limit(96),
+                    );
+                    if field.changed() {
                         panel.message = None;
                     }
                     let name = panel.name.trim();
                     let replace = panel.names.iter().any(|n| n == name);
                     let label = if replace { "Replace" } else { "Save" };
-                    if ui
-                        .add_enabled(
-                            !self.busy() && !self.loading() && valid_name(name),
-                            Button::new(label).min_size(vec2(76.0, 26.0)),
-                        )
-                        .clicked()
-                    {
+                    let enabled = !self.busy() && !self.loading() && valid_name(name);
+                    let submit = field.lost_focus()
+                        && ui.input(|i| i.modifiers == egui::Modifiers::NONE && i.key_pressed(Key::Enter));
+                    let button = Button::new(label).min_size(vec2(76.0, 26.0));
+                    if ui.add_enabled(enabled, button).clicked() || (enabled && submit) {
                         action = Some(Action::Save(
                             name.to_owned(),
                             replace,
