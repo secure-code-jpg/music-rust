@@ -1,4 +1,5 @@
 use super::*;
+use gio::prelude::*;
 
 #[test]
 #[ignore = "requires a private session bus"]
@@ -9,7 +10,7 @@ fn mpris_controls_and_timeline_follow_session_replacement() {
     assert!(player.mpris.borrow().is_some());
 
     let mut state = player.state.borrow_mut();
-    state.queue = vec!["first.wav".into(), "second.wav".into()];
+    state.queue = Arc::new(vec!["first.wav".into(), "second.wav".into()]);
     state.track = Some(state.select_track(0));
     state.session = Some(Session::test_track(Mode::Playing));
     drop(state);

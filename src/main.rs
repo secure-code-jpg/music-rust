@@ -5,7 +5,9 @@ mod decoder_protocol;
 #[cfg(test)]
 mod desktop_tests;
 mod mpris;
+mod playlists;
 mod portal;
+mod queue;
 mod render;
 mod ui;
 
@@ -19,7 +21,7 @@ use std::{
     },
 };
 
-use gio::{glib, prelude::*};
+use gio::glib;
 use winit::window::{UserAttentionType, Window};
 
 use audio::{Mode, Session};
@@ -28,6 +30,12 @@ const APP_ID: &str = "io.github.secure_code_jpg.PlainMusic";
 
 const MAX_SELECTION_ITEMS: usize = 2048;
 const MAX_QUEUE_PATH_BYTES: usize = 4 * 1024 * 1024;
+
+// A requested track beyond the loaded prefix must never be used as a queue index.
+struct Advance {
+    index: usize,
+    mode: Option<Mode>,
+}
 
 enum PendingPlayback {
     Navigate { index: usize, mode: Option<Mode> },
@@ -38,44 +46,16 @@ enum PendingPlayback {
 struct State {
     track: Option<PathBuf>,
     track_number: u64,
-    queue: Vec<PathBuf>,
+    queue: Arc<Vec<PathBuf>>,
     queue_index: Option<usize>,
+    filling: bool,
+    waiting: Option<Advance>,
     pending: Option<PendingPlayback>,
     session: Option<Session>,
     duration_ms: Option<u64>,
 }
 
 impl State {
-    fn replace_queue(&mut self, uris: &glib::Variant) -> Result<(), &'static str> {
-        let count = uris.n_children();
-        if count > MAX_SELECTION_ITEMS {
-            return Err("Choose at most 2,048 files at a time.");
-        }
-
-        let mut paths = Vec::new();
-        paths
-            .try_reserve_exact(count)
-            .map_err(|_| "Not enough memory for this selection. Choose fewer files.")?;
-        let mut remaining = MAX_QUEUE_PATH_BYTES;
-        for value in uris.iter() {
-            let uri = value.str().ok_or("Could not read the file selection.")?;
-            let Some(path) = gio::File::for_uri(uri).path() else {
-                continue;
-            };
-            remaining = remaining
-                .checked_sub(path.capacity())
-                .ok_or("The selected paths exceed 4 MiB. Choose fewer files.")?;
-            paths.push(path);
-        }
-        if paths.is_empty() {
-            return Err("Choose audio files stored on this device.");
-        }
-
-        self.queue = paths;
-        self.queue_index = None;
-        Ok(())
-    }
-
     // Controls follow the destination while the outgoing worker shuts down.
     fn mode(&self) -> Option<Mode> {
         match self.pending {
@@ -91,6 +71,7 @@ impl State {
     }
 
     fn navigate(&mut self, index: usize, mode: Option<Mode>) -> Option<PathBuf> {
+        self.waiting = None;
         if let Some(session) = &self.session {
             session.set_mode(Mode::Stopping);
             self.pending = Some(PendingPlayback::Navigate { index, mode });
@@ -101,6 +82,9 @@ impl State {
     }
 
     fn play(&mut self) -> Option<PathBuf> {
+        if let Some(advance) = &mut self.waiting {
+            advance.mode = Some(Mode::Playing);
+        }
         let Some(session) = &self.session else {
             return self.track.clone();
         };
@@ -116,6 +100,9 @@ impl State {
     }
 
     fn pause(&mut self) {
+        if let Some(advance) = &mut self.waiting {
+            advance.mode = Some(Mode::Paused);
+        }
         match &mut self.pending {
             Some(PendingPlayback::Navigate { mode, .. }) => {
                 if mode.is_some() {
@@ -145,9 +132,15 @@ impl State {
         }
     }
 
+    fn next_target(&self) -> usize {
+        self.waiting
+            .as_ref()
+            .map_or(self.queue.len(), |w| w.index + 1)
+    }
+
     fn next_index(&self) -> Option<usize> {
         let index = self.navigation_index().map_or(0, |index| index + 1);
-        (index < self.queue.len()).then_some(index)
+        (self.waiting.is_none() && index < self.queue.len()).then_some(index)
     }
 
     fn previous_index(&self) -> Option<usize> {
@@ -173,6 +166,9 @@ struct Player {
     status: Cell<&'static str>,
     error: Cell<Option<&'static str>>,
     chooser: RefCell<Option<portal::Request>>,
+    loader: RefCell<queue::Loader>,
+    storage_busy: Cell<bool>,
+    playlists: RefCell<Option<playlists::Panel>>,
 }
 
 impl Player {
@@ -186,6 +182,9 @@ impl Player {
             status: Cell::new("Open audio files to begin"),
             error: Cell::default(),
             chooser: RefCell::default(),
+            loader: RefCell::default(),
+            storage_busy: Cell::default(),
+            playlists: RefCell::default(),
         });
         if let Some(bus) = bus {
             match mpris::Service::register(bus, &player) {
@@ -244,11 +243,13 @@ impl Player {
     }
 
     fn can_go_next(&self) -> bool {
-        self.state.borrow().next_index().is_some()
+        let state = self.state.borrow();
+        state.next_index().is_some() || state.filling && state.next_target() < MAX_SELECTION_ITEMS
     }
 
     fn can_go_previous(&self) -> bool {
-        self.state.borrow().previous_index().is_some()
+        let state = self.state.borrow();
+        state.waiting.is_some() || state.previous_index().is_some()
     }
 
     fn can_seek(&self) -> bool {
@@ -272,15 +273,38 @@ impl Player {
     }
 
     fn next(self: &Rc<Self>) {
-        let index = self.state.borrow().next_index();
-        if let Some(index) = index {
+        let mut state = self.state.borrow_mut();
+        if let Some(index) = state.next_index() {
+            drop(state);
             self.navigate(index, self.mode());
+        } else if state.filling && state.next_target() < MAX_SELECTION_ITEMS {
+            state.waiting = Some(Advance {
+                index: state.next_target(),
+                mode: state
+                    .waiting
+                    .as_ref()
+                    .map_or_else(|| state.mode(), |w| w.mode),
+            });
+            drop(state);
+            self.refresh();
         }
     }
 
     fn previous(self: &Rc<Self>) {
-        let index = self.state.borrow().previous_index();
-        if let Some(index) = index {
+        let mut state = self.state.borrow_mut();
+        if let Some(mut advance) = state.waiting.take() {
+            advance.index = advance.index.saturating_sub(1);
+            if advance.index >= state.queue.len() {
+                state.waiting = Some(advance);
+            } else if state.navigation_index() != Some(advance.index) {
+                drop(state);
+                self.navigate(advance.index, advance.mode);
+                return;
+            }
+            drop(state);
+            self.refresh();
+        } else if let Some(index) = state.previous_index() {
+            drop(state);
             self.navigate(index, self.mode());
         }
     }
@@ -321,6 +345,7 @@ impl Player {
     }
 
     fn stop(&self) {
+        self.cancel_load();
         self.state.borrow_mut().stop();
         self.refresh();
     }
@@ -360,9 +385,17 @@ impl Player {
             Some(PendingPlayback::Replay(mode)) => {
                 state.track.clone().map(|path| (path, Some(mode)))
             }
-            None if !stopped && result.is_ok() => state
-                .next_index()
-                .map(|index| (state.select_track(index), Some(Mode::Playing))),
+            None if !stopped && result.is_ok() => {
+                if state.filling && state.next_index().is_none() && state.waiting.is_none() {
+                    state.waiting = Some(Advance {
+                        index: state.queue.len(),
+                        mode: Some(Mode::Playing),
+                    });
+                }
+                state
+                    .next_index()
+                    .map(|index| (state.select_track(index), Some(Mode::Playing)))
+            }
             None => None,
         };
         drop(state);
@@ -446,7 +479,9 @@ fn status_with_queue(mut status: String, queued: usize) -> String {
 }
 
 fn display_name(path: &Path) -> String {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // Keep layout work bounded for malformed paths in saved playlists.
+    let bytes = path.file_name().unwrap_or_default().as_encoded_bytes();
+    let name = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
     let safe: String = name
         .chars()
         .filter(|ch| {
@@ -481,9 +516,11 @@ mod tests {
 
     fn second_track(mode: Option<Mode>) -> State {
         State {
-            queue: ["first", "second", "third", "fourth"]
-                .map(PathBuf::from)
-                .into(),
+            queue: Arc::new(
+                ["first", "second", "third", "fourth"]
+                    .map(PathBuf::from)
+                    .into(),
+            ),
             queue_index: Some(1),
             track: Some("second".into()),
             session: mode.map(Session::without_worker),
@@ -517,43 +554,6 @@ mod tests {
         state.stop();
         assert_eq!(state.navigation_index(), Some(1));
         assert_eq!(state.queued(), 2);
-    }
-
-    #[test]
-    fn selection_keeps_local_paths_in_order() {
-        let mut state = State::default();
-        let remote = "https://example.invalid/remote.wav";
-        assert!(
-            state
-                .replace_queue(&Vec::<String>::new().to_variant())
-                .is_err()
-        );
-        assert!(
-            state
-                .replace_queue(&[remote].as_slice().to_variant())
-                .is_err()
-        );
-        let uris = ["file:///one.wav", remote, "file:///two.wav"];
-        state.replace_queue(&uris.as_slice().to_variant()).unwrap();
-        assert_eq!(state.queue, [Path::new("/one.wav"), Path::new("/two.wav")]);
-    }
-
-    #[test]
-    fn oversized_selection_preserves_playback_and_queue() {
-        let mut files = vec!["file:///track.wav"; MAX_SELECTION_ITEMS];
-        let mut state = State::default();
-        state.replace_queue(&files.to_variant()).unwrap();
-        assert_eq!(state.queue.len(), MAX_SELECTION_ITEMS);
-
-        let mut playing = second_track(Some(Mode::Playing));
-        files.push("https://example.invalid/remote.wav");
-        assert!(playing.replace_queue(&files.to_variant()).is_err());
-        let long_path = format!("file://{}", "/directory".repeat(210));
-        let paths = vec![long_path.as_str(); MAX_SELECTION_ITEMS];
-        assert!(playing.replace_queue(&paths.to_variant()).is_err());
-        assert_eq!(playing.queue.len(), 4);
-        assert_eq!(playing.queue_index, Some(1));
-        assert!(playing.mode() == Some(Mode::Playing));
     }
 
     #[test]
