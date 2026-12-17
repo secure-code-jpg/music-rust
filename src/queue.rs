@@ -1,6 +1,6 @@
 //! One producer, one pending replacement, and at most two messages in flight.
 use futures_channel::mpsc;
-use gio::glib;
+use gio::{glib, prelude::*};
 use std::{
     future::poll_fn,
     path::PathBuf,
@@ -36,6 +36,27 @@ fn local_path(uri: &str) -> Option<PathBuf> {
 }
 
 impl Source {
+    // GApplication can receive Open from another process. Bound the encoded
+    // request here, then apply the same decoded path checks as the portal.
+    pub(super) fn desktop(files: &[gio::File]) -> Result<Self> {
+        if files.is_empty() || files.len() > MAX_SELECTION_ITEMS {
+            return Err("Choose between 1 and 2,048 audio files.");
+        }
+        let mut remaining = 4 * MAX_QUEUE_PATH_BYTES;
+        let mut uris = Vec::with_capacity(files.len());
+        for file in files {
+            if !file.has_uri_scheme("file") {
+                return Err("Choose local audio files.");
+            }
+            let uri = file.uri();
+            remaining = remaining
+                .checked_sub(uri.len())
+                .ok_or("The selection is too large.")?;
+            uris.push(uri.as_str().to_variant());
+        }
+        Ok(Self::Picker(glib::Variant::array_from_iter::<String>(uris)))
+    }
+
     fn quick_first(&self) -> Option<PathBuf> {
         let Self::Picker(uris) = self else {
             return None;
@@ -269,7 +290,6 @@ impl Player {
 mod tests {
     use super::*;
     use crate::Session;
-    use gio::prelude::*;
 
     fn channel() -> (Producer, mpsc::Receiver<Message>) {
         let (tx, rx) = mpsc::channel(1);
@@ -280,6 +300,17 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn desktop_open_accepts_local_paths_and_bounds_remote_requests() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let path = OsStr::from_bytes(b"/run/user/1000/doc/abc/a #1-\xff.mp3");
+        let file = gio::File::for_path(path);
+        let source = Source::desktop(std::slice::from_ref(&file)).unwrap();
+        assert_eq!(source.quick_first(), Some(PathBuf::from(path)));
+        assert!(Source::desktop(&[gio::File::for_uri("https://example.invalid/a.mp3")]).is_err());
+        assert!(Source::desktop(&vec![file; MAX_SELECTION_ITEMS + 1]).is_err());
     }
 
     #[test]

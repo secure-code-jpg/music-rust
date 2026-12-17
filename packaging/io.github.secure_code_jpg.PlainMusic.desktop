@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Plain Music
-Comment=Play a local audio file
-Exec=plain-music
+Comment=Play local audio files
+Exec=plain-music %F
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/x-wav;
 Icon=io.github.secure_code_jpg.PlainMusic
 Terminal=false
-OnlyShowIn=KDE;
 Categories=AudioVideo;Audio;Player;
 StartupNotify=true

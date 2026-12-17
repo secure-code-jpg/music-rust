@@ -14,17 +14,33 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::{APP_ID, Mode, Player, render::Atlas};
+use crate::{APP_ID, MAX_SELECTION_ITEMS, Mode, Player, queue::Source, render::Atlas};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BACKGROUND: Color32 = Color32::from_rgb(24, 27, 33);
 const ACCENT: Color32 = Color32::from_rgb(112, 221, 193);
 
 pub(super) fn run() -> Result<()> {
-    let app = gio::Application::builder().application_id(APP_ID).build();
+    let args = std::env::args_os().skip(1);
+    if args.len() > MAX_SELECTION_ITEMS {
+        return Err("Choose at most 2,048 files at a time.".into());
+    }
+    // %F supplies paths, including document-portal paths and non-UTF-8 names.
+    let files: Vec<_> = args.map(gio::File::for_commandline_arg).collect();
+    if files.iter().any(|file| !file.has_uri_scheme("file")) {
+        return Err("Choose local audio files.".into());
+    }
+    let app = gio::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
     app.register(gio::Cancellable::NONE)?;
     if app.is_remote() {
-        app.activate();
+        if files.is_empty() {
+            app.activate();
+        } else {
+            app.open(&files, "");
+        }
         if let Some(bus) = app.dbus_connection() {
             bus.flush_sync(gio::Cancellable::NONE)?;
         }
@@ -34,6 +50,7 @@ pub(super) fn run() -> Result<()> {
     let mut events = EventLoop::builder().with_wayland().build()?;
     let mut handler = Handler {
         app,
+        files,
         view: None,
         error: None,
     };
@@ -55,6 +72,7 @@ pub(super) fn run() -> Result<()> {
 
 struct Handler {
     app: gio::Application,
+    files: Vec<gio::File>,
     view: Option<View>,
     error: Option<Box<dyn Error>>,
 }
@@ -63,7 +81,12 @@ impl ApplicationHandler for Handler {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.view.is_none() {
             match View::new(events, &self.app) {
-                Ok(view) => self.view = Some(view),
+                Ok(view) => {
+                    if !self.files.is_empty() {
+                        view.player.open_files(&std::mem::take(&mut self.files));
+                    }
+                    self.view = Some(view);
+                }
                 Err(error) => {
                     self.error = Some(error);
                     events.exit();
@@ -129,6 +152,13 @@ impl View {
         );
         let bus = app.dbus_connection();
         let player = Player::new(Rc::downgrade(&window), bus.clone());
+        let weak = Rc::downgrade(&player);
+        app.connect_open(move |_, files, _| {
+            if let Some(player) = weak.upgrade() {
+                player.open_files(files);
+                player.raise();
+            }
+        });
         let weak = Rc::downgrade(&player);
         app.connect_activate(move |_| {
             if let Some(player) = weak.upgrade() {
@@ -217,6 +247,21 @@ impl Drop for View {
 }
 
 impl Player {
+    fn open_files(self: &Rc<Self>, files: &[gio::File]) {
+        self.playlists.take();
+        match Source::desktop(files) {
+            Ok(source) => {
+                // A late response from an earlier picker must not replace this queue.
+                self.chooser.take();
+                self.load(source);
+            }
+            Err(message) => {
+                self.error.set(Some(message));
+                self.redraw();
+            }
+        }
+    }
+
     pub(super) fn timeline_active(&self) -> bool {
         let state = self.state.borrow();
         self.playlists.borrow().is_none()

@@ -41,7 +41,10 @@ jobs:
         run: |
           dbus-run-session -- bash -euo pipefail <<'VERIFY'
           flatpak install --user --noninteractive --assumeyes --bundle dist/PlainMusic.flatpak
-          flatpak info --user io.github.secure_code_jpg.PlainMusic
+          app_id=io.github.secure_code_jpg.PlainMusic
+          flatpak info --user "$app_id"
+          desktop="$(flatpak info --user --show-location "$app_id")/export/share/applications/$app_id.desktop"
+          grep '^Exec=' "$desktop" | grep -F -- '--file-forwarding' | grep -F '%F'
           flatpak run --user --command=sh io.github.secure_code_jpg.PlainMusic -eu -c '
             for binary in /app/bin/plain-music /app/bin/plain-music-decoder; do
               test -x "$binary"

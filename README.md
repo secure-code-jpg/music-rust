@@ -2,6 +2,8 @@
 
 Plain Music is a minimal Wayland music player. It plays local MP3, FLAC, Ogg Vorbis, and PCM WAV files with mono or stereo audio at 8–192 kHz. Press Ctrl+O and select one or more files. Playback advances through the selection in the order returned by the file picker.
 
+In your file manager, select one or more tracks and choose **Open With → Plain Music**. Set Plain Music as the default for each audio type you want to open by double-clicking. A new selection replaces the queue in the running player. Flatpak forwards only the selected files through the document portal.
+
 Choose up to 2,048 files at a time. If a selection exceeds this limit or needs more than 4 MiB for local paths, Plain Music keeps the current queue and playback unchanged.
 
 After the safety checks, Plain Music starts the first track while the remaining paths load in order. Open **Playlists → Queue** to jump to any loaded track. Choosing another playlist replaces the current load. **Stop** cancels loading and keeps the tracks already added.
