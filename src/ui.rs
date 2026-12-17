@@ -274,6 +274,22 @@ impl Player {
             self.playlist_controls(ui);
             return;
         }
+        // Consume repeats too so holding Space cannot activate focused buttons.
+        let space = ui.input_mut(|input| {
+            let first = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Space,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if *modifiers == Modifiers::NONE
+                )
+            });
+            input.consume_key(Modifiers::NONE, Key::Space) && first
+        });
         let pressed = |mods, key| ui.input_mut(|i| i.consume_key(mods, key));
         if pressed(Modifiers::CTRL, Key::O) || pressed(Modifiers::ALT, Key::O) {
             self.choose(bus);
@@ -387,7 +403,9 @@ impl Player {
                             .fill(ACCENT)
                             .min_size(size),
                     )
+                    .on_hover_text("Play or pause (Space)")
                     .clicked()
+                    || (space && has_track)
                 {
                     self.toggle();
                 }
