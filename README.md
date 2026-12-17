@@ -4,7 +4,9 @@ Plain Music is a minimal Wayland music player. It plays local MP3, FLAC, Ogg Vor
 
 Choose up to 2,048 files at a time. If a selection exceeds this limit or needs more than 4 MiB for local paths, Plain Music keeps the current queue and playback unchanged.
 
-The media keys and Media Player widget control play, pause, resume, stop, and track navigation through MPRIS. Use Previous or Ctrl+Left to go back one song, and Next or Ctrl+Right to go forward. Going back keeps the upcoming songs in the queue. Stop keeps the remaining queue available.
+After the safety checks, Plain Music starts the first track while the remaining paths load in order. Open **Playlists → Queue** to jump to any loaded track. Choosing another playlist replaces the current load. **Stop** cancels loading and keeps the tracks already added.
+
+The media keys and Media Player widget control play, pause, resume, stop, and track navigation through MPRIS. Use Previous or Ctrl+Left to go back one song, and Next or Ctrl+Right to go forward. Going back keeps the upcoming songs in the queue.
 
 Use the timeline or DE Media Player widget to seek through a track with a known duration. Press Left or Right in Plain Music to move ten seconds at a time.
 

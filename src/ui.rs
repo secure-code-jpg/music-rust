@@ -347,7 +347,10 @@ impl Player {
                     self.toggle();
                 }
                 if ui
-                    .add_enabled(self.mode().is_some(), Button::new("Stop").min_size(size))
+                    .add_enabled(
+                        self.mode().is_some() || self.loading(),
+                        Button::new("Stop").min_size(size),
+                    )
                     .clicked()
                 {
                     self.stop();

@@ -1,9 +1,6 @@
 //! Private, versioned playlists. NUL separates Unix paths losslessly, including
 //! paths containing newlines or non-UTF-8 bytes.
-use crate::{
-    APP_ID, MAX_QUEUE_PATH_BYTES, MAX_SELECTION_ITEMS, Player,
-    queue::{Job, Source},
-};
+use crate::{APP_ID, MAX_QUEUE_PATH_BYTES, MAX_SELECTION_ITEMS, Player, queue::Source};
 use egui::{Button, Key, TextEdit, Ui, vec2};
 use gio::glib;
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
@@ -187,6 +184,7 @@ pub(super) fn paths(bytes: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    queue_view: bool,
     names: Vec<String>,
     name: String,
     message: Option<&'static str>,
@@ -204,7 +202,7 @@ impl Player {
     fn update_playlists(self: &Rc<Self>, save: Option<(String, bool)>) {
         let save =
             save.map(|(name, replace)| (name, replace, Arc::clone(&self.state.borrow().queue)));
-        self.job.set(Job::Storage);
+        self.storage_busy.set(true);
         let task = gio::spawn_blocking(move || {
             let store = Store::open()?;
             let saved = save.is_some();
@@ -217,7 +215,7 @@ impl Player {
         glib::MainContext::default().spawn_local(async move {
             let result = task.await.unwrap_or(Err(STORAGE));
             let Some(player) = weak.upgrade() else { return };
-            player.job.set(Job::Idle);
+            player.storage_busy.set(false);
             if let Some(panel) = player.playlists.borrow_mut().as_mut() {
                 match result {
                     Ok((names, saved)) => {
@@ -235,17 +233,49 @@ impl Player {
         self.redraw();
     }
 
+    fn queue_rows(&self, ui: &mut Ui) -> Option<usize> {
+        let state = self.state.borrow();
+        if state.queue.is_empty() {
+            ui.weak("No tracks queued");
+            return None;
+        }
+        let mut play = None;
+        let current = state.navigation_index();
+        egui::ScrollArea::vertical().id_salt("queue").show_rows(
+            ui,
+            24.0,
+            state.queue.len(),
+            |ui, range| {
+                for index in range {
+                    let title = crate::display_name(&state.queue[index]);
+                    let row = Button::new(format!("{}  {title}", index + 1))
+                        .truncate()
+                        .selected(current == Some(index))
+                        .min_size(vec2(ui.available_width(), 24.0));
+                    if ui.add(row).clicked() {
+                        play = Some(index);
+                    }
+                }
+            },
+        );
+        play
+    }
+
     pub(super) fn playlist_controls(self: &Rc<Self>, ui: &mut Ui) {
         let mut close = ui.input(|i| i.key_pressed(Key::Escape));
         let mut open = None;
         let mut save = None;
+        let mut play = None;
         egui::Frame::NONE.inner_margin(14).show(ui, |ui| {
             let mut panel = self.playlists.borrow_mut();
             let Some(panel) = panel.as_mut() else { return };
             ui.horizontal(|ui| {
                 close |= ui.button("Back").clicked();
-                ui.strong("Playlists");
-                if self.busy() {
+                ui.selectable_value(&mut panel.queue_view, false, "Saved");
+                ui.selectable_value(&mut panel.queue_view, true, "Queue");
+                if self.loading() {
+                    ui.label("Loading…");
+                } else if self.busy() {
                     ui.label("Working…");
                 } else if let Some(message) = panel.message {
                     ui.add(egui::Label::new(message).truncate())
@@ -255,6 +285,10 @@ impl Player {
                 }
             });
             ui.add_space(5.0);
+            if panel.queue_view {
+                play = self.queue_rows(ui);
+                return;
+            }
             if !self.state.borrow().queue.is_empty() {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 86.0).max(0.0);
@@ -274,7 +308,7 @@ impl Player {
                     let label = if replace { "Replace" } else { "Save" };
                     if ui
                         .add_enabled(
-                            !self.busy() && valid_name(name),
+                            !self.busy() && !self.loading() && valid_name(name),
                             Button::new(label).min_size(vec2(76.0, 26.0)),
                         )
                         .clicked()
@@ -303,10 +337,12 @@ impl Player {
                 }
             });
         });
-        if close || open.is_some() {
+        if close || open.is_some() || play.is_some() {
             self.playlists.take();
             if let Some(name) = open {
                 self.load(Source::Saved(name));
+            } else if let Some(index) = play {
+                self.navigate(index, Some(crate::Mode::Playing));
             }
             self.redraw();
         } else if save.is_some() {

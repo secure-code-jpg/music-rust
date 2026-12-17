@@ -1648,6 +1648,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "futures-channel",
+ "futures-executor",
  "gio",
  "glib-unix",
  "libc",
