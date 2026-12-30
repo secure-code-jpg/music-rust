@@ -15,8 +15,7 @@ use rustix::{
 
 use super::{Control, Mode, PlaybackResult};
 use crate::decoder_protocol::{
-    FRAME_HEADER_SIZE, HELLO, MAX_DURATION_MS, MAX_PACKET_FRAMES, NEXT, OPEN, SEEK, UNKNOWN_MS,
-    supported_signal,
+    FRAME_HEADER_SIZE, HELLO, MAX_DURATION_MS, NEXT, OPEN, SEEK, UNKNOWN_MS, packet_samples,
 };
 
 const DECODE_ERROR: &str = "The audio decoder stopped or could not read this file.";
@@ -121,14 +120,14 @@ impl Decoder {
             return Ok(Some(Frame::End));
         }
 
-        let rate = u32::from_le_bytes(header[0..4].try_into().unwrap());
-        let channels = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        let frames = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        if !supported_signal(rate, channels) || !(1..=MAX_PACKET_FRAMES).contains(&frames) {
-            return Err(INVALID_RESPONSE);
+        let fields: [[u8; 4]; 3] = bytemuck::cast(header);
+        let [rate, channels, frames] = fields.map(u32::from_le_bytes);
+        let channels = channels as usize;
+        let sample_count =
+            packet_samples(rate, channels, frames as usize).ok_or(INVALID_RESPONSE)?;
+        if sample_count > samples.len() {
+            samples.resize(sample_count, 0);
         }
-        let sample_count = frames * channels;
-        samples.resize(samples.len().max(sample_count), 0);
         let samples = &mut samples[..sample_count];
         if !self.receive(bytemuck::cast_slice_mut(samples), deadline, control)? {
             return Ok(None);

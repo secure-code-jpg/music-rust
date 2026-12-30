@@ -14,7 +14,7 @@ use std::{
 
 use protocol::{
     FRAME_HEADER_SIZE, HELLO, MAX_DURATION_MS, MAX_PACKET_FRAMES, NEXT, OPEN, SEEK, UNKNOWN_MS,
-    supported_signal,
+    packet_samples, supported_signal,
 };
 use rustix::process::{
     DumpableBehavior, Resource, Rlimit, Signal, getppid, getrlimit, set_dumpable_behavior,
@@ -40,30 +40,31 @@ use symphonia::{
 };
 
 const MAX_PACKET_BYTES: usize = 1024 * 1024;
+const HEADER_WORDS: usize = FRAME_HEADER_SIZE / size_of::<i16>();
 const MAX_BAD_PACKETS: usize = 32;
 const MAX_ADDRESS_SPACE: u64 = 256 * 1024 * 1024;
 const MAX_PROBE_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_LEADING_TAGS: usize = 16;
 const ID3_HEADER_SIZE: u64 = 10;
 
-struct TrackFile {
-    file: File,
+struct TrackFile<'a> {
+    file: &'a File,
     length: u64,
 }
 
-impl Read for TrackFile {
+impl Read for TrackFile<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.file.read(buffer)
     }
 }
 
-impl Seek for TrackFile {
+impl Seek for TrackFile<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.file.seek(position)
     }
 }
 
-impl MediaSource for TrackFile {
+impl MediaSource for TrackFile<'_> {
     fn is_seekable(&self) -> bool {
         true
     }
@@ -111,14 +112,21 @@ fn skip_leading_tags(source: &mut MediaSourceStream<'_>, length: u64) -> io::Res
 }
 
 fn main() -> ExitCode {
-    if run().is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    let mut requests = io::stdin().lock();
+    let Ok((file, length, mut responses)) = setup() else {
+        return ExitCode::FAILURE;
+    };
+    let track = TrackFile {
+        file: &file,
+        length,
+    };
+    let result = decode(track, &mut requests, &mut responses);
+    // Debug builds of File::drop use fcntl, which the sandbox forbids. Replies
+    // are unbuffered, so let the kernel close both descriptors on process exit.
+    std::process::exit(i32::from(result.is_err()))
 }
 
-fn run() -> Result<(), Box<dyn StdError>> {
+fn setup() -> Result<(File, u64, File), Box<dyn StdError>> {
     // The launcher attaches the validated read-only audio descriptor as fd 2.
     // Cache its size before sandboxing, so decoding needs no path or stat calls.
     let parent = getppid();
@@ -131,18 +139,19 @@ fn run() -> Result<(), Box<dyn StdError>> {
     if !metadata.is_file() {
         return Err("A regular audio file is required.".into());
     }
-    let track_file = TrackFile {
-        file,
-        length: metadata.len(),
-    };
-
-    let mut requests = io::stdin().lock();
-    let mut responses = File::from(rustix::io::dup(io::stdout())?);
+    let responses = File::from(rustix::io::dup(io::stdout())?);
     // Seed Rust's thread-local hash state before glibc's first getrandom
     // call can set up its vDSO mapping. No audio has been read at this point.
     std::hint::black_box(RandomState::new());
-    restrict(track_file.file.as_raw_fd(), responses.as_raw_fd())?;
+    restrict(file.as_raw_fd(), responses.as_raw_fd())?;
+    Ok((file, metadata.len(), responses))
+}
 
+fn decode(
+    track_file: TrackFile<'_>,
+    requests: &mut impl Read,
+    responses: &mut File,
+) -> Result<(), Box<dyn StdError>> {
     let mut request = [0; 1];
     if requests.read(&mut request)? == 0 {
         return Ok(());
@@ -195,8 +204,7 @@ fn run() -> Result<(), Box<dyn StdError>> {
 
     responses.write_all(&HELLO)?;
     responses.write_all(&duration.unwrap_or(UNKNOWN_MS).to_le_bytes())?;
-    responses.flush()?;
-    let mut samples = Vec::<i16>::new();
+    let mut response = Vec::<i16>::new();
     while requests.read(&mut request)? != 0 {
         match request[0] {
             SEEK => {
@@ -253,23 +261,27 @@ fn run() -> Result<(), Box<dyn StdError>> {
                     if frames == 0 {
                         continue;
                     }
-                    if !supported_signal(rate, channels) || frames > MAX_PACKET_FRAMES {
-                        return Err("Unsupported audio stream parameters.".into());
+                    // Keep the header and PCM in one aligned buffer. Only initialize
+                    // new space when a larger packet arrives, then write both together.
+                    let words = packet_samples(rate, channels, frames)
+                        .and_then(|count| count.checked_add(HEADER_WORDS))
+                        .ok_or("Unsupported audio stream parameters.")?;
+                    if words > response.len() {
+                        response.resize(words, 0);
                     }
-                    let mut header = [0; FRAME_HEADER_SIZE];
+                    let reply = &mut response[..words];
+                    let (header, samples) = reply.split_at_mut(HEADER_WORDS);
+                    let header: &mut [u8] = bytemuck::cast_slice_mut(header);
                     header[0..4].copy_from_slice(&rate.to_le_bytes());
                     header[4..8].copy_from_slice(&(channels as u32).to_le_bytes());
                     header[8..12].copy_from_slice(&(frames as u32).to_le_bytes());
-                    samples.clear();
-                    decoded.copy_to_vec_interleaved(&mut samples);
-                    responses.write_all(&header)?;
-                    responses.write_all(bytemuck::cast_slice(&samples))?;
+                    decoded.copy_to_slice_interleaved(samples);
+                    responses.write_all(bytemuck::cast_slice(reply))?;
                     break;
                 }
             }
             _ => return Err("Unknown request.".into()),
         }
-        responses.flush()?;
     }
     Ok(())
 }

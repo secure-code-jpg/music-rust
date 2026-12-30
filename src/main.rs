@@ -442,40 +442,42 @@ impl Player {
     }
 
     fn status_text(&self) -> String {
-        let state = self.state.borrow();
-        let Some(session) = state.session.as_ref() else {
-            return status_with_queue(self.status.get().into(), state.queued());
-        };
-        let mode = state.mode().unwrap_or(Mode::Stopping);
-        let (elapsed, duration) = if state.pending.is_some() {
-            (None, None)
-        } else {
-            (session.elapsed_ms(), state.duration_ms)
-        };
-        let playback_time = |ms| {
-            let position = timestamp(ms);
-            match duration {
-                Some(duration) => format!("{position} / {}", timestamp(duration)),
-                None => position,
-            }
-        };
-        let label = match (mode, elapsed) {
-            (Mode::Stopping, _) => "Stopping…".into(),
-            (Mode::Paused, Some(ms)) => format!("Paused · {}", playback_time(ms)),
-            (Mode::Paused, None) => "Paused".into(),
-            (Mode::Playing, Some(ms)) => format!("Playing · {}", playback_time(ms)),
-            (Mode::Playing, None) => "Opening…".into(),
-        };
-        status_with_queue(label, state.queued())
-    }
-}
-
-fn status_with_queue(mut status: String, queued: usize) -> String {
-    if queued != 0 {
         use std::fmt::Write;
-        let _ = write!(status, " · {queued} queued");
+
+        let state = self.state.borrow();
+        let mut status = String::with_capacity(64);
+        if let Some(session) = &state.session {
+            let mode = state.mode().unwrap_or(Mode::Stopping);
+            let elapsed = if state.pending.is_none() && mode != Mode::Stopping {
+                session.elapsed_ms()
+            } else {
+                None
+            };
+            status.push_str(match mode {
+                Mode::Stopping => "Stopping…",
+                Mode::Paused => "Paused",
+                Mode::Playing if elapsed.is_some() => "Playing",
+                Mode::Playing => "Opening…",
+            });
+            if let Some(ms) = elapsed {
+                let mut append_time = |separator: &str, ms: u64| {
+                    let seconds = ms / 1_000;
+                    let _ = write!(status, "{separator}{}:{:02}", seconds / 60, seconds % 60);
+                };
+                append_time(" · ", ms);
+                if let Some(duration) = state.duration_ms {
+                    append_time(" / ", duration);
+                }
+            }
+        } else {
+            status.push_str(self.status.get());
+        }
+        let queued = state.queued();
+        if queued != 0 {
+            let _ = write!(status, " · {queued} queued");
+        }
+        status
     }
-    status
 }
 
 fn display_name(path: &Path) -> String {
@@ -499,11 +501,6 @@ fn volume_gain(value: f64) -> Option<u16> {
     value
         .is_finite()
         .then(|| (value.clamp(0.0, 1.0) * f64::from(audio::UNITY_GAIN)).round() as u16)
-}
-
-fn timestamp(ms: u64) -> String {
-    let seconds = ms / 1_000;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

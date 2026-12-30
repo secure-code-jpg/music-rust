@@ -363,7 +363,9 @@ fn play(
         // Decode and send one packet at a time. Check playback state every ~20 ms of PCM.
         for chunk in samples.chunks_mut(rate as usize / 50 * channels) {
             let gain = volume.load(Ordering::Relaxed);
-            if gain != UNITY_GAIN {
+            if gain == 0 {
+                chunk.fill(0);
+            } else if gain != UNITY_GAIN {
                 for sample in chunk.iter_mut() {
                     let scaled = i32::from(*sample) * i32::from(gain) / i32::from(UNITY_GAIN);
                     *sample = scaled as i16;

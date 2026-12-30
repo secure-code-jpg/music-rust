@@ -19,11 +19,22 @@ const DO_NOT_QUEUE: u32 = 4;
 
 type Properties = BTreeMap<&'static str, Variant>;
 
+const NOTIFIED_PROPERTIES: [&str; 8] = [
+    "PlaybackStatus",
+    "Metadata",
+    "Volume",
+    "CanPlay",
+    "CanPause",
+    "CanGoNext",
+    "CanGoPrevious",
+    "CanSeek",
+];
+
 pub struct Service {
     connection: gio::DBusConnection,
     registrations: Vec<gio::RegistrationId>,
     name: String,
-    last_properties: RefCell<Properties>,
+    last_properties: RefCell<[Variant; NOTIFIED_PROPERTIES.len()]>,
 }
 
 impl Service {
@@ -120,10 +131,7 @@ impl Service {
                         "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
                         "Position" => player.as_ref().map_or(0, |p| position(p)).to_variant(),
                         "CanControl" => player.is_some().to_variant(),
-                        name => {
-                            let mut properties = properties(player.as_deref());
-                            properties.remove(name).expect("MPRIS player property")
-                        }
+                        name => property(player.as_deref(), name),
                     }
                 }
             })
@@ -178,21 +186,27 @@ impl Service {
             connection,
             registrations: vec![root, playback],
             name,
-            last_properties: RefCell::new(properties(Some(player))),
+            last_properties: RefCell::new(
+                NOTIFIED_PROPERTIES.map(|name| property(Some(player), name)),
+            ),
         })
     }
 
     pub fn update(&self, player: &Player) {
-        let properties = properties(Some(player));
-        let changed: Properties = properties
-            .iter()
-            .filter(|(name, value)| self.last_properties.borrow().get(*name) != Some(*value))
-            .map(|(name, value)| (*name, value.clone()))
-            .collect();
+        let mut changed = Properties::new();
+        for (name, last) in NOTIFIED_PROPERTIES
+            .into_iter()
+            .zip(self.last_properties.borrow_mut().iter_mut())
+        {
+            let value = property(Some(player), name);
+            if *last != value {
+                *last = value.clone();
+                changed.insert(name, value);
+            }
+        }
         if changed.is_empty() {
             return;
         }
-        self.last_properties.replace(properties);
         let _ = self.connection.emit_signal(
             None,
             PATH,
@@ -241,7 +255,27 @@ fn unsupported(call: gio::DBusMethodInvocation) {
     );
 }
 
-fn properties(player: Option<&Player>) -> Properties {
+fn property(player: Option<&Player>, name: &str) -> Variant {
+    match name {
+        "PlaybackStatus" => match player.and_then(Player::mode) {
+            Some(Mode::Playing) => "Playing",
+            Some(Mode::Paused) => "Paused",
+            _ => "Stopped",
+        }
+        .to_variant(),
+        "Metadata" => metadata(player),
+        "Volume" => player.map_or(1.0, Player::volume).to_variant(),
+        "CanPlay" | "CanPause" => player
+            .is_some_and(|p| p.state.borrow().track.is_some())
+            .to_variant(),
+        "CanGoNext" => player.is_some_and(Player::can_go_next).to_variant(),
+        "CanGoPrevious" => player.is_some_and(Player::can_go_previous).to_variant(),
+        "CanSeek" => player.is_some_and(Player::can_seek).to_variant(),
+        _ => unreachable!("Properties are validated by D-Bus introspection"),
+    }
+}
+
+fn metadata(player: Option<&Player>) -> Variant {
     let mut metadata = Properties::new();
     if let Some(player) = player {
         let state = player.state.borrow();
@@ -256,28 +290,7 @@ fn properties(player: Option<&Player>) -> Properties {
             }
         }
     }
-    let status = match player.and_then(Player::mode) {
-        Some(Mode::Playing) => "Playing",
-        Some(Mode::Paused) => "Paused",
-        _ => "Stopped",
-    };
-    let has_track = !metadata.is_empty();
-    BTreeMap::from([
-        ("PlaybackStatus", status.to_variant()),
-        ("Metadata", metadata.to_variant()),
-        ("Volume", player.map_or(1.0, Player::volume).to_variant()),
-        ("CanPlay", has_track.to_variant()),
-        ("CanPause", has_track.to_variant()),
-        (
-            "CanGoNext",
-            player.is_some_and(Player::can_go_next).to_variant(),
-        ),
-        (
-            "CanGoPrevious",
-            player.is_some_and(Player::can_go_previous).to_variant(),
-        ),
-        ("CanSeek", player.is_some_and(Player::can_seek).to_variant()),
-    ])
+    metadata.to_variant()
 }
 
 fn position(player: &Player) -> i64 {
