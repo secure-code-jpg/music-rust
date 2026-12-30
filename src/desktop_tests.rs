@@ -14,6 +14,8 @@ fn mpris_controls_and_timeline_follow_session_replacement() {
     state.track = Some(state.select_track(0));
     state.session = Some(Session::test_track(Mode::Playing));
     drop(state);
+    player.refresh_progress();
+    assert_eq!(player.status_text(), "Playing · 0:05 / 1:00 · 1 queued");
 
     let bus = app.dbus_connection().unwrap();
     let call = |interface: &str, method: &str, args: glib::Variant| {
@@ -36,6 +38,8 @@ fn mpris_controls_and_timeline_follow_session_replacement() {
         call(properties, "Get", (interface, name).to_variant()).child_get::<glib::Variant>(0)
     };
     assert_eq!(get("Position").get::<i64>(), Some(5_000_000));
+    assert_eq!(get("CanPlay").get::<bool>(), Some(true));
+    assert_eq!(get("CanGoNext").get::<bool>(), Some(true));
     for (value, expected) in [(0.5, 0.5), (-0.25, 0.0), (2.0, 1.0)] {
         call(
             properties,
@@ -47,6 +51,7 @@ fn mpris_controls_and_timeline_follow_session_replacement() {
 
     assert!(player.timeline_active());
     call(interface, "Pause", ().to_variant());
+    assert_eq!(get("PlaybackStatus").str(), Some("Paused"));
     assert!(!player.timeline_active());
     call(interface, "Play", ().to_variant());
     assert!(player.timeline_active());

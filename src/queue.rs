@@ -202,6 +202,14 @@ impl Player {
             self.refresh();
             return;
         }
+        let first = source.quick_first();
+        if matches!(&source, Source::Picker(uris) if uris.n_children() == 1)
+            && let Some(path) = first
+        {
+            // The entire selection passed the inline checks. Audio still opens on its worker.
+            self.start_queue(path, false);
+            return;
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
         self.loader.borrow_mut().active = Some(Arc::clone(&cancelled));
         // futures-channel reserves one extra slot per sender. There is exactly one.
@@ -210,7 +218,6 @@ impl Player {
             tx,
             cancelled: Arc::clone(&cancelled),
         };
-        let first = source.quick_first();
         let started = first.is_some();
         if let Some(path) = first {
             self.receive(Message::First(path));
@@ -261,18 +268,21 @@ impl Player {
         self.redraw();
     }
 
-    fn receive(self: &Rc<Self>, message: Message) {
+    fn start_queue(self: &Rc<Self>, path: PathBuf, filling: bool) {
         let mut state = self.state.borrow_mut();
+        state.queue = Arc::new(vec![path]);
+        state.queue_index = None;
+        state.filling = filling;
+        state.waiting = None;
+        drop(state);
+        self.navigate(0, Some(Mode::Playing));
+    }
+
+    fn receive(self: &Rc<Self>, message: Message) {
         match message {
-            Message::First(path) => {
-                state.queue = Arc::new(vec![path]);
-                state.queue_index = None;
-                state.filling = true;
-                state.waiting = None;
-                drop(state);
-                self.navigate(0, Some(Mode::Playing));
-            }
+            Message::First(path) => self.start_queue(path, true),
             Message::More(paths) => {
+                let mut state = self.state.borrow_mut();
                 Arc::make_mut(&mut state.queue).extend(paths);
                 let loaded = state.queue.len();
                 if let Some(advance) = state.waiting.take_if(|w| w.index < loaded) {
@@ -309,6 +319,12 @@ mod tests {
         let file = gio::File::for_path(path);
         let source = Source::desktop(std::slice::from_ref(&file)).unwrap();
         assert_eq!(source.quick_first(), Some(PathBuf::from(path)));
+        let player = Player::new(std::rc::Weak::new(), None);
+        player.state.borrow_mut().session = Some(Session::without_worker(Mode::Playing));
+        player.load(source);
+        assert!(!player.loading());
+        assert!(!player.can_go_next());
+        assert_eq!(*player.state.borrow().queue, [PathBuf::from(path)]);
         assert!(Source::desktop(&[gio::File::for_uri("https://example.invalid/a.mp3")]).is_err());
         assert!(Source::desktop(&vec![file; MAX_SELECTION_ITEMS + 1]).is_err());
     }

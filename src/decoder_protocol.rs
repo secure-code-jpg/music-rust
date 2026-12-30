@@ -12,3 +12,10 @@ pub const FRAME_HEADER_SIZE: usize = 12;
 pub fn supported_signal(rate: u32, channels: usize) -> bool {
     (8_000..=192_000).contains(&rate) && (1..=2).contains(&channels)
 }
+
+pub fn packet_samples(rate: u32, channels: usize, frames: usize) -> Option<usize> {
+    if !supported_signal(rate, channels) || !(1..=MAX_PACKET_FRAMES).contains(&frames) {
+        return None;
+    }
+    frames.checked_mul(channels)
+}
