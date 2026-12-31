@@ -2,11 +2,17 @@
 
 Plain Music is a minimal Wayland music player. It plays local MP3, FLAC, Ogg Vorbis, and PCM WAV files with mono or stereo audio at 8–192 kHz. Press Ctrl+O and select one or more files. Playback advances through the selection in the order returned by the file picker.
 
+Click **Folder…** or press **Ctrl+Shift+O** to play the audio files directly inside a folder in filename order. Plain Music looks for `.mp3`, `.flac`, `.ogg`, `.oga`, and `.wav` files, ignoring case. It skips subfolders and symbolic links. If the folder has no matching files, the current queue stays in place.
+
 In your file manager, select one or more tracks and choose **Open With → Plain Music**. Set Plain Music as the default for each audio type you want to open by double-clicking. A new selection replaces the queue in the running player. Flatpak forwards only the selected files through the document portal.
 
 Choose up to 2,048 files at a time. If a selection exceeds this limit or needs more than 4 MiB for local paths, Plain Music keeps the current queue and playback unchanged.
 
 After the safety checks, Plain Music starts the first track while the remaining paths load in order. Open **Playlists → Queue** to jump to any loaded track. Choosing another playlist replaces the current load. **Stop** cancels loading and keeps the tracks already added.
+
+If a track is missing, inaccessible, unsupported, or damaged, Plain Music moves on to the next track and shows a skip count. Playback stops at the end of the queue or if the audio output or decoder process fails.
+
+Press `{` to slow down or `}` to speed up in 0.1× steps from 0.1× to 5×. **Backspace** resets playback to 1×. The speed carries over between tracks until you close the player. [libsonic](https://github.com/ZirekHQ/libsonic-rs) preserves pitch when changing speed. Playback at 1× bypasses this processing.
 
 The media keys and Media Player widget control play, pause, resume, stop, and track navigation through MPRIS. Use Previous or Ctrl+Left to go back one song, and Next or Ctrl+Right to go forward. Going back keeps the upcoming songs in the queue.
 
@@ -18,7 +24,7 @@ The application and decoder are written in Rust. [egui](https://github.com/emilk
 
 Choose **Playlists**, enter a name and click **Save**. This saves the entire queue, including played tracks and duplicates, in its original order. Enter an existing name to **Replace** it. To reopen a playlist and play it from the beginning, click its name. Plain Music always starts with an empty queue.
 
-Plain Music stores up to 128 playlists in `$XDG_DATA_HOME/io.github.secure_code_jpg.PlainMusic/playlists/` (by default under `~/.local/share` outside Flatpak). Names can be up to 96 UTF-8 bytes. Each file contains local paths, including any paths granted by the Flatpak portal. A playlist cannot renew revoked access. If a track is missing or inaccessible, use **Next** then **Play** to continue, or select the files again with **Open** and replace the playlist.
+Plain Music stores up to 128 playlists in `$XDG_DATA_HOME/io.github.secure_code_jpg.PlainMusic/playlists/` (by default under `~/.local/share` outside Flatpak). Names can be up to 96 UTF-8 bytes. Each file contains local paths, including any paths granted by the Flatpak portal. Skipping a track leaves the saved playlist intact. To restore revoked access, select the files or folder again and replace the playlist.
 
 ## Flatpak
 
@@ -29,7 +35,7 @@ flatpak install --user ./PlainMusic.flatpak
 flatpak run io.github.secure_code_jpg.PlainMusic
 ```
 
-The Flatpak requests only the Wayland and PulseAudio sockets. It uses the system file chooser portal for selected files and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
+The Flatpak requests only the Wayland and PulseAudio sockets. It uses the system file chooser portal for selected files and folders and Flatpak’s built-in MPRIS rule for the media controls. The PulseAudio socket is a shared audio-server permission. Plain Music opens playback streams only.
 
 Plain Music draws its controls on the CPU and presents them through Wayland shared memory. It redraws on input and player events. While playing, the visible timeline refreshes once per second. Audio playback runs independently.
 
@@ -80,7 +86,7 @@ Run the MPRIS and timeline state checks on a private D-Bus session.
 dbus-run-session -- cargo test --locked --bin plain-music desktop_tests -- --ignored
 ```
 
-For the PulseAudio check, choose a local audio clip under two seconds. This test plays it four times at unity gain. Set the decoder path to your own build if you use a custom target directory.
+For the PulseAudio check, choose a local audio clip under two seconds. This test plays it at 1×, 1.5×, 5×, then 1× again at unity gain. Set the decoder path to your own build if you use a custom target directory.
 
 ```sh
 cargo build --locked --bins

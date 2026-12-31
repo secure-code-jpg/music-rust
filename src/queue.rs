@@ -2,8 +2,9 @@
 use futures_channel::mpsc;
 use gio::{glib, prelude::*};
 use std::{
+    fs,
     future::poll_fn,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -22,6 +23,7 @@ const CANCELLED: &str = "Selection cancelled.";
 
 pub(super) enum Source {
     Picker(glib::Variant),
+    Folder(PathBuf),
     Saved(String),
 }
 
@@ -36,6 +38,18 @@ fn local_path(uri: &str) -> Option<PathBuf> {
 }
 
 impl Source {
+    pub(super) fn folder(uris: &glib::Variant) -> Result<Self> {
+        const INVALID: &str = "Choose one local folder.";
+        if uris.n_children() != 1 || uris.size() > MAX_QUEUE_PATH_BYTES {
+            return Err(INVALID);
+        }
+        let uri = uris.try_child_value(0).ok_or(INVALID)?;
+        uri.str()
+            .and_then(local_path)
+            .map(Self::Folder)
+            .ok_or(INVALID)
+    }
+
     // GApplication can receive Open from another process. Bound the encoded
     // request here, then apply the same decoded path checks as the portal.
     pub(super) fn desktop(files: &[gio::File]) -> Result<Self> {
@@ -118,11 +132,55 @@ impl Producer {
         Ok(())
     }
 
+    // Scan only the selected directory. Validate the whole bounded list before
+    // publishing the first track, so a failed scan leaves playback alone.
+    fn folder_tracks(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        const READ_ERROR: &str = "Could not read the selected folder.";
+        const EXTENSIONS: [&str; 5] = ["mp3", "flac", "ogg", "oga", "wav"];
+        let mut tracks = Vec::new();
+        let mut budget = MAX_QUEUE_PATH_BYTES;
+        for entry in fs::read_dir(dir).map_err(|_| READ_ERROR)? {
+            if self.cancelled() {
+                return Err(CANCELLED);
+            }
+            let entry = entry.map_err(|_| READ_ERROR)?;
+            let path = entry.path();
+            let Some(extension) = path.extension() else {
+                continue;
+            };
+            if !EXTENSIONS
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+                || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                continue;
+            }
+            if tracks.len() == MAX_SELECTION_ITEMS {
+                return Err("Choose a folder with at most 2,048 tracks.");
+            }
+            budget = budget
+                .checked_sub(path.capacity())
+                .ok_or("The folder's paths exceed 4 MiB.")?;
+            tracks.push(path);
+        }
+        if tracks.is_empty() {
+            return Err("No supported audio files in this folder.");
+        }
+        // Every entry has the same parent, so compare the raw names without
+        // parsing path components at every comparison.
+        tracks.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        Ok(tracks)
+    }
+
     fn run(mut self, source: Source, started: bool) -> Result<()> {
         if self.cancelled() {
             return Ok(());
         }
         match source {
+            Source::Folder(dir) => {
+                let tracks = self.folder_tracks(&dir)?;
+                self.publish(tracks.into_iter())
+            }
             Source::Saved(name) => {
                 // Validate the entire bounded snapshot before replacing playback.
                 let data = Store::open()?.read(&name)?;
@@ -272,6 +330,7 @@ impl Player {
         let mut state = self.state.borrow_mut();
         state.queue = Arc::new(vec![path]);
         state.queue_index = None;
+        state.skipped = 0;
         state.filling = filling;
         state.waiting = None;
         drop(state);
@@ -310,6 +369,24 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn folder_publishes_only_direct_audio_files_in_filename_order() {
+        let dir = std::env::temp_dir().join(format!("plain-music-{}", glib::uuid_string_random()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("album.mp3")).unwrap();
+        for file in ["b.FLAC", "a.wav", "cover.jpg", "album.mp3/sub.ogg"] {
+            fs::write(dir.join(file), []).unwrap();
+        }
+        std::os::unix::fs::symlink("a.wav", dir.join("link.wav")).unwrap();
+        let (worker, mut rx) = channel();
+        let uri = gio::File::for_path(&dir).uri();
+        let source = Source::folder(&[uri.as_str()].to_variant()).unwrap();
+        worker.run(source, false).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Message::First(p)) if p == dir.join("a.wav")));
+        assert!(matches!(rx.try_recv(), Ok(Message::More(paths)) if paths == [dir.join("b.FLAC")]));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

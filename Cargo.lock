@@ -1055,6 +1055,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsonic"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12144df92e273c46ee8e85aa84470319379d9d019db0bd490e6f77f5606e6b64"
+
+[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1653,6 +1659,7 @@ dependencies = [
  "glib-unix",
  "libc",
  "libpulse-binding",
+ "libsonic",
  "rustix 1.1.6",
  "seccompiler",
  "softbuffer",

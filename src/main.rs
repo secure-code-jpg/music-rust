@@ -15,16 +15,13 @@ use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU16, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use gio::glib;
 use winit::window::{UserAttentionType, Window};
 
-use audio::{Mode, Session};
+use audio::{Mode, PlaybackError, Session};
 
 const APP_ID: &str = "io.github.secure_code_jpg.PlainMusic";
 
@@ -48,6 +45,7 @@ struct State {
     track_number: u64,
     queue: Arc<Vec<PathBuf>>,
     queue_index: Option<usize>,
+    skipped: usize,
     filling: bool,
     waiting: Option<Advance>,
     pending: Option<PendingPlayback>,
@@ -155,12 +153,30 @@ impl State {
         self.queue_index = Some(index);
         self.queue[index].clone()
     }
+
+    fn after_track(&mut self, mode: Mode, result: Result<(), PlaybackError>) -> Option<PathBuf> {
+        if mode == Mode::Stopping || matches!(result, Err(PlaybackError::Player(_))) {
+            return None;
+        }
+        let next = self.next_index();
+        if result.is_err() && (next.is_some() || self.filling) {
+            self.skipped = self.skipped.saturating_add(1);
+        }
+        // The first file can fail before the next batch has reached the UI.
+        if self.filling && next.is_none() && self.waiting.is_none() {
+            self.waiting = Some(Advance {
+                index: self.queue.len(),
+                mode: Some(mode),
+            });
+        }
+        next.map(|index| self.select_track(index))
+    }
 }
 
 struct Player {
     state: RefCell<State>,
     mpris: RefCell<Option<mpris::Service>>,
-    volume: Arc<AtomicU16>,
+    settings: Arc<audio::Settings>,
     window: std::rc::Weak<Window>,
     track_name: RefCell<String>,
     status: Cell<&'static str>,
@@ -176,10 +192,10 @@ impl Player {
         let player = Rc::new(Self {
             state: RefCell::default(),
             mpris: RefCell::default(),
-            volume: Arc::new(AtomicU16::new(audio::UNITY_GAIN)),
+            settings: Arc::default(),
             window,
             track_name: RefCell::new("No track selected".into()),
-            status: Cell::new("Open audio files to begin"),
+            status: Cell::new("Open audio files or a folder to begin"),
             error: Cell::default(),
             chooser: RefCell::default(),
             loader: RefCell::default(),
@@ -219,7 +235,8 @@ impl Player {
             self.idle("Stopped");
             return;
         };
-        let Ok((session, mut events)) = Session::start(path, Arc::clone(&self.volume), mode) else {
+        let Ok((session, mut events)) = Session::start(path, Arc::clone(&self.settings), mode)
+        else {
             drop(state);
             self.idle("Could not start the audio worker.");
             return;
@@ -351,18 +368,30 @@ impl Player {
     }
 
     fn volume(&self) -> f64 {
-        f64::from(self.volume.load(Ordering::Relaxed)) / f64::from(audio::UNITY_GAIN)
+        f64::from(self.settings.volume.load(Ordering::Relaxed)) / f64::from(audio::UNITY_GAIN)
     }
 
     fn set_volume(&self, value: f64) -> bool {
         let Some(gain) = volume_gain(value) else {
             return false;
         };
-        if self.volume.load(Ordering::Relaxed) != gain {
-            self.volume.store(gain, Ordering::Relaxed);
+        if self.settings.volume.load(Ordering::Relaxed) != gain {
+            self.settings.volume.store(gain, Ordering::Relaxed);
             self.notify_mpris();
         }
         true
+    }
+
+    fn speed(&self) -> u8 {
+        self.settings.speed.load(Ordering::Relaxed)
+    }
+
+    fn set_speed(&self, speed: u8) {
+        let speed = speed.clamp(audio::MIN_SPEED, audio::MAX_SPEED);
+        if speed != self.speed() {
+            self.settings.speed.store(speed, Ordering::Relaxed);
+            self.refresh();
+        }
     }
 
     fn notify_mpris(&self) {
@@ -376,7 +405,7 @@ impl Player {
         let Some(session) = state.session.take() else {
             return;
         };
-        let stopped = session.mode() == Mode::Stopping;
+        let mode = session.mode();
         let result = session.finish();
         let next_track = match state.pending.take() {
             Some(PendingPlayback::Navigate { index, mode }) => {
@@ -385,27 +414,18 @@ impl Player {
             Some(PendingPlayback::Replay(mode)) => {
                 state.track.clone().map(|path| (path, Some(mode)))
             }
-            None if !stopped && result.is_ok() => {
-                if state.filling && state.next_index().is_none() && state.waiting.is_none() {
-                    state.waiting = Some(Advance {
-                        index: state.queue.len(),
-                        mode: Some(Mode::Playing),
-                    });
-                }
-                state
-                    .next_index()
-                    .map(|index| (state.select_track(index), Some(Mode::Playing)))
-            }
-            None => None,
+            None => state
+                .after_track(mode, result)
+                .map(|path| (path, Some(mode))),
         };
         drop(state);
         if let Some((path, mode)) = next_track {
             self.start(path, mode);
         } else {
-            self.idle(if stopped {
-                "Stopped"
-            } else {
-                result.err().unwrap_or("Finished")
+            self.idle(match result {
+                _ if mode == Mode::Stopping => "Stopped",
+                Ok(()) => "Finished",
+                Err(PlaybackError::Track(message) | PlaybackError::Player(message)) => message,
             });
         }
     }
@@ -446,6 +466,10 @@ impl Player {
 
         let state = self.state.borrow();
         let mut status = String::with_capacity(64);
+        let speed = self.speed();
+        if speed != audio::NORMAL_SPEED {
+            let _ = write!(status, "{:.1}× · ", audio::rate(speed));
+        }
         if let Some(session) = &state.session {
             let mode = state.mode().unwrap_or(Mode::Stopping);
             let elapsed = if state.pending.is_none() && mode != Mode::Stopping {
@@ -475,6 +499,9 @@ impl Player {
         let queued = state.queued();
         if queued != 0 {
             let _ = write!(status, " · {queued} queued");
+        }
+        if state.skipped != 0 {
+            let _ = write!(status, " · {} skipped", state.skipped);
         }
         status
     }
@@ -523,6 +550,29 @@ mod tests {
             session: mode.map(Session::without_worker),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn skip_only_failed_tracks_and_never_wrap() {
+        let mut state = second_track(None);
+        let bad = Err(PlaybackError::Track("bad track"));
+        let player = Err(PlaybackError::Player("output lost"));
+        assert_eq!(state.after_track(Mode::Playing, player), None);
+        assert_eq!(state.after_track(Mode::Stopping, bad), None);
+        assert_eq!(state.after_track(Mode::Playing, bad), Some("third".into()));
+        assert_eq!(state.after_track(Mode::Playing, bad), Some("fourth".into()));
+        assert_eq!(state.after_track(Mode::Playing, bad), None);
+        assert_eq!(state.skipped, 2);
+
+        state.filling = true;
+        assert_eq!(state.after_track(Mode::Paused, bad), None);
+        assert!(matches!(
+            state.waiting,
+            Some(Advance {
+                index: 4,
+                mode: Some(Mode::Paused)
+            })
+        ));
     }
 
     #[test]

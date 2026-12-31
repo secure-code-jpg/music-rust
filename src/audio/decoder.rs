@@ -13,9 +13,10 @@ use rustix::{
     io::Errno,
 };
 
-use super::{Control, Mode, PlaybackResult};
+use super::{Control, Mode, PlaybackError, PlaybackResult};
 use crate::decoder_protocol::{
-    FRAME_HEADER_SIZE, HELLO, MAX_DURATION_MS, NEXT, OPEN, SEEK, UNKNOWN_MS, packet_samples,
+    BAD_TRACK, FRAME_HEADER_SIZE, HELLO, MAX_DURATION_MS, NEXT, OPEN, SEEK, UNKNOWN_MS,
+    packet_samples,
 };
 
 const DECODE_ERROR: &str = "The audio decoder stopped or could not read this file.";
@@ -40,7 +41,7 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn open(file: File, control: &Control) -> Result<Option<(Self, u64)>, &'static str> {
+    pub(super) fn open(file: File, control: &Control) -> PlaybackResult<Option<(Self, u64)>> {
         let executable = std::env::current_exe()
             .map_err(|_| "Could not locate the audio decoder.")?
             .with_file_name("plain-music-decoder");
@@ -73,7 +74,7 @@ impl Decoder {
             return Ok(None);
         }
         if hello != HELLO {
-            return Err(INVALID_RESPONSE);
+            return Err(INVALID_RESPONSE.into());
         }
         let mut duration = [0; 8];
         if !decoder.receive(&mut duration, deadline, control)? {
@@ -81,16 +82,12 @@ impl Decoder {
         }
         let duration = u64::from_le_bytes(duration);
         if duration != UNKNOWN_MS && !(1..=MAX_DURATION_MS).contains(&duration) {
-            return Err(INVALID_RESPONSE);
+            return Err(INVALID_RESPONSE.into());
         }
         Ok(Some((decoder, duration)))
     }
 
-    pub(super) fn seek(
-        &mut self,
-        position: u64,
-        control: &Control,
-    ) -> Result<Option<u64>, &'static str> {
+    pub(super) fn seek(&mut self, position: u64, control: &Control) -> PlaybackResult<Option<u64>> {
         let mut request = [0; 9];
         request[0] = SEEK;
         request[1..].copy_from_slice(&position.to_le_bytes());
@@ -101,7 +98,7 @@ impl Decoder {
         }
         let actual = u64::from_le_bytes(reply);
         if actual != UNKNOWN_MS && actual > MAX_DURATION_MS {
-            return Err(INVALID_RESPONSE);
+            return Err(INVALID_RESPONSE.into());
         }
         Ok(Some(actual))
     }
@@ -110,7 +107,7 @@ impl Decoder {
         &mut self,
         samples: &'samples mut Vec<i16>,
         control: &Control,
-    ) -> Result<Option<Frame<'samples>>, &'static str> {
+    ) -> PlaybackResult<Option<Frame<'samples>>> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut header = [0; FRAME_HEADER_SIZE];
         if !self.exchange(&[NEXT], &mut header, deadline, control)? {
@@ -145,7 +142,7 @@ impl Decoder {
         reply: &mut [u8],
         deadline: Instant,
         control: &Control,
-    ) -> Result<bool, &'static str> {
+    ) -> PlaybackResult<bool> {
         // A misbehaving child can return replies without consuming requests.
         // Bound writes as well as reads so a full pipe cannot block Stop.
         if !transfer(
@@ -158,7 +155,11 @@ impl Decoder {
         )? {
             return Ok(false);
         }
-        self.receive(reply, deadline, control)
+        let received = self.receive(reply, deadline, control)?;
+        if received && BAD_TRACK.starts_with(reply) {
+            return Err(PlaybackError::Track("Unsupported or damaged audio file."));
+        }
+        Ok(received)
     }
 
     fn receive(
@@ -178,7 +179,7 @@ impl Decoder {
     }
 }
 
-fn set_nonblocking(pipe: &impl AsFd) -> PlaybackResult {
+fn set_nonblocking(pipe: &impl AsFd) -> Result<(), &'static str> {
     let flags = fcntl_getfl(pipe).map_err(|_| DECODE_ERROR)?;
     fcntl_setfl(pipe, flags | OFlags::NONBLOCK).map_err(|_| DECODE_ERROR)
 }

@@ -7,7 +7,7 @@ use gio::{
 
 use crate::{
     APP_ID, Player,
-    audio::{Mode, SeekOutcome},
+    audio::{self, Mode, SeekOutcome},
 };
 
 const ROOT: &str = "org.mpris.MediaPlayer2";
@@ -19,10 +19,11 @@ const DO_NOT_QUEUE: u32 = 4;
 
 type Properties = BTreeMap<&'static str, Variant>;
 
-const NOTIFIED_PROPERTIES: [&str; 8] = [
+const NOTIFIED_PROPERTIES: [&str; 9] = [
     "PlaybackStatus",
     "Metadata",
     "Volume",
+    "Rate",
     "CanPlay",
     "CanPause",
     "CanGoNext",
@@ -128,7 +129,8 @@ impl Service {
                 move |_, _, _, _, name| {
                     let player = weak.upgrade();
                     match name {
-                        "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
+                        "MinimumRate" => audio::rate(audio::MIN_SPEED).to_variant(),
+                        "MaximumRate" => audio::rate(audio::MAX_SPEED).to_variant(),
                         "Position" => player.as_ref().map_or(0, |p| position(p)).to_variant(),
                         "CanControl" => player.is_some().to_variant(),
                         name => property(player.as_deref(), name),
@@ -145,7 +147,13 @@ impl Service {
                         player.pause();
                         true
                     }
-                    "Rate" => value == 1.0,
+                    "Rate"
+                        if (audio::rate(audio::MIN_SPEED)..=audio::rate(audio::MAX_SPEED))
+                            .contains(&value) =>
+                    {
+                        player.set_speed((value * f64::from(audio::NORMAL_SPEED)).round() as u8);
+                        true
+                    }
                     _ => false,
                 }
             })
@@ -265,6 +273,7 @@ fn property(player: Option<&Player>, name: &str) -> Variant {
         .to_variant(),
         "Metadata" => metadata(player),
         "Volume" => player.map_or(1.0, Player::volume).to_variant(),
+        "Rate" => player.map_or(1.0, |p| audio::rate(p.speed())).to_variant(),
         "CanPlay" | "CanPause" => player
             .is_some_and(|p| p.state.borrow().track.is_some())
             .to_variant(),

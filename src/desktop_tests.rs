@@ -40,6 +40,16 @@ fn mpris_controls_and_timeline_follow_session_replacement() {
     assert_eq!(get("Position").get::<i64>(), Some(5_000_000));
     assert_eq!(get("CanPlay").get::<bool>(), Some(true));
     assert_eq!(get("CanGoNext").get::<bool>(), Some(true));
+    assert_eq!(get("MinimumRate").get::<f64>(), Some(0.1));
+    assert_eq!(get("MaximumRate").get::<f64>(), Some(5.0));
+    for (value, expected) in [(5.0, 5.0), (1.24, 1.2), (1.0, 1.0)] {
+        call(
+            properties,
+            "Set",
+            (interface, "Rate", value.to_variant()).to_variant(),
+        );
+        assert_eq!(get("Rate").get::<f64>(), Some(expected));
+    }
     for (value, expected) in [(0.5, 0.5), (-0.25, 0.0), (2.0, 1.0)] {
         call(
             properties,
