@@ -43,7 +43,9 @@ Plain Music draws its controls on the CPU and presents them through Wayland shar
 
 ### GitHub Actions (x86-64)
 
-Open [Build Plain Music Flatpak](https://github.com/secure-code-jpg/music-rust/actions/workflows/build-flatpak.yml), select **Run workflow**, choose your branch, and start the run. Relevant source pushes also start a build automatically. After the run succeeds, download `PlainMusic-flatpak-x86_64` from its Artifacts section and extract the ZIP to obtain `PlainMusic.flatpak`. GitHub may require you to sign in to download artifacts.
+Download `PlainMusic.flatpak` and `PlainMusic.flatpak.sha256` from the [latest release](https://github.com/secure-code-jpg/music-rust/releases/latest). Save them together and run `sha256sum -c PlainMusic.flatpak.sha256` before installation.
+
+For a development build, open [Build Flatpak](https://github.com/secure-code-jpg/music-rust/actions/workflows/build-flatpak.yml) and select **Run workflow**. Leave **release_tag** blank. Extract the single `PlainMusic.flatpak` file from the resulting ZIP. Maintainers can publish both release downloads by running the workflow on `main` with a new version tag such as `v2.0`.
 
 ### Local build
 
