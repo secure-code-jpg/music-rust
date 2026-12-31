@@ -399,7 +399,9 @@ impl Player {
                     let label = if replace { "Replace" } else { "Save" };
                     let enabled = !self.busy() && !self.loading() && valid_name(name);
                     let submit = field.lost_focus()
-                        && ui.input(|i| i.modifiers == egui::Modifiers::NONE && i.key_pressed(Key::Enter));
+                        && ui.input(|i| {
+                            i.modifiers == egui::Modifiers::NONE && i.key_pressed(Key::Enter)
+                        });
                     let button = Button::new(label).min_size(vec2(76.0, 26.0));
                     if ui.add_enabled(enabled, button).clicked() || (enabled && submit) {
                         action = Some(Action::Save(
@@ -465,7 +467,9 @@ mod tests {
         let store = Store::at(&root).unwrap();
         let track = root.join("track.mp3");
         stdfs::write(&track, b"music").unwrap();
-        store.save("A", std::slice::from_ref(&track), false).unwrap();
+        store
+            .save("A", std::slice::from_ref(&track), false)
+            .unwrap();
         store
             .save("B", &[PathBuf::from("/other.mp3")], false)
             .unwrap();

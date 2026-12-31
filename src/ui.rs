@@ -14,7 +14,9 @@ use winit::{
     window::{Window, WindowId},
 };
 
-use crate::{APP_ID, MAX_SELECTION_ITEMS, Mode, Player, queue::Source, render::Atlas};
+use crate::{
+    APP_ID, MAX_SELECTION_ITEMS, Mode, Player, audio, portal::Pick, queue::Source, render::Atlas,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BACKGROUND: Color32 = Color32::from_rgb(24, 27, 33);
@@ -291,8 +293,21 @@ impl Player {
             input.consume_key(Modifiers::NONE, Key::Space) && first
         });
         let pressed = |mods, key| ui.input_mut(|i| i.consume_key(mods, key));
-        if pressed(Modifiers::CTRL, Key::O) || pressed(Modifiers::ALT, Key::O) {
-            self.choose(bus);
+        if pressed(Modifiers::NONE, Key::OpenCurlyBracket)
+            || pressed(Modifiers::SHIFT, Key::OpenBracket)
+        {
+            self.set_speed(self.speed() - 1);
+        } else if pressed(Modifiers::NONE, Key::CloseCurlyBracket)
+            || pressed(Modifiers::SHIFT, Key::CloseBracket)
+        {
+            self.set_speed(self.speed() + 1);
+        } else if pressed(Modifiers::NONE, Key::Backspace) {
+            self.set_speed(audio::NORMAL_SPEED);
+        }
+        if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::O) {
+            self.choose(bus, Pick::Folder);
+        } else if pressed(Modifiers::CTRL, Key::O) || pressed(Modifiers::ALT, Key::O) {
+            self.choose(bus, Pick::Files);
         }
         if pressed(Modifiers::CTRL, Key::ArrowLeft) {
             self.previous();
@@ -308,7 +323,7 @@ impl Player {
             ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
             ui.add_space(((ui.available_height() - 125.0) * 0.5).max(0.0));
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 158.0).max(0.0);
+                let width = (ui.available_width() - 242.0).max(0.0);
                 ui.allocate_ui_with_layout(
                     vec2(width, 30.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -333,12 +348,22 @@ impl Player {
                 if ui
                     .add_enabled(
                         !self.busy(),
+                        Button::new("Folder…").min_size(vec2(76.0, 30.0)),
+                    )
+                    .on_hover_text("Open folder (Ctrl+Shift+O)")
+                    .clicked()
+                {
+                    self.choose(bus, Pick::Folder);
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy(),
                         Button::new("Open…").min_size(vec2(64.0, 30.0)),
                     )
                     .on_hover_text("Open audio files (Ctrl+O)")
                     .clicked()
                 {
-                    self.choose(bus);
+                    self.choose(bus, Pick::Files);
                 }
             });
             if let Some(error) = self.error.get() {
@@ -355,7 +380,8 @@ impl Player {
                         RichText::new(self.status_text()).color(Color32::from_rgb(174, 183, 198)),
                     )
                     .truncate(),
-                );
+                )
+                .on_hover_text("Use { and } to change speed by 0.1×. Backspace resets to 1×.");
             }
             let (mut elapsed, duration, has_track) = {
                 let state = self.state.borrow();

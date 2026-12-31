@@ -10,7 +10,7 @@ use libpulse_binding::{
     time::MicroSeconds,
 };
 
-use super::{Control, Mode, PlaybackResult};
+use super::{Control, Mode};
 
 const OUTPUT_ERROR: &str = "Audio output disconnected.";
 const CONNECT_ERROR: &str = "Could not connect to PulseAudio.";
@@ -163,7 +163,7 @@ impl Output {
     }
 }
 
-fn poll(mainloop: &mut Mainloop, error: &'static str) -> PlaybackResult {
+fn poll(mainloop: &mut Mainloop, error: &'static str) -> Result<(), &'static str> {
     // Limit waits so Stop can interrupt a stalled or suspended sink.
     mainloop
         .prepare(Some(MicroSeconds(20_000)))

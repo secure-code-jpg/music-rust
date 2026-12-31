@@ -121,6 +121,9 @@ fn main() -> ExitCode {
         length,
     };
     let result = decode(track, &mut requests, &mut responses);
+    if result.is_err() {
+        let _ = responses.write_all(&protocol::BAD_TRACK);
+    }
     // Debug builds of File::drop use fcntl, which the sandbox forbids. Replies
     // are unbuffered, so let the kernel close both descriptors on process exit.
     std::process::exit(i32::from(result.is_err()))

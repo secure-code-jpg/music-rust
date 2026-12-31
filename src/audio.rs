@@ -1,5 +1,6 @@
 mod decoder;
 mod output;
+mod tempo;
 
 use std::{
     fs::File,
@@ -8,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering},
     },
     thread,
 };
@@ -17,10 +18,33 @@ use decoder::{Decoder, Frame};
 use futures_channel::mpsc;
 use output::Output;
 use rustix::fs::{FileType, Mode as FileMode, OFlags, fstat};
+use tempo::Tempo;
 
 use crate::decoder_protocol::UNKNOWN_MS;
 
 pub const UNITY_GAIN: u16 = 1000;
+// Tenths of normal speed, so repeated key presses do not accumulate rounding error.
+pub const MIN_SPEED: u8 = 1;
+pub const NORMAL_SPEED: u8 = 10;
+pub const MAX_SPEED: u8 = 50;
+
+pub fn rate(speed: u8) -> f64 {
+    f64::from(speed) / f64::from(NORMAL_SPEED)
+}
+
+pub struct Settings {
+    pub volume: AtomicU16,
+    pub speed: AtomicU8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            volume: AtomicU16::new(UNITY_GAIN),
+            speed: AtomicU8::new(NORMAL_SPEED),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -29,7 +53,20 @@ pub enum Mode {
     Stopping,
 }
 
-pub type PlaybackResult = Result<(), &'static str>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackError {
+    Track(&'static str),
+    Player(&'static str),
+}
+
+// Only explicitly identified track failures may advance the queue.
+impl From<&'static str> for PlaybackError {
+    fn from(message: &'static str) -> Self {
+        Self::Player(message)
+    }
+}
+
+type PlaybackResult<T = ()> = Result<T, PlaybackError>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SeekOutcome {
@@ -154,7 +191,7 @@ impl Session {
 
     pub fn start(
         path: PathBuf,
-        volume: Arc<AtomicU16>,
+        settings: Arc<Settings>,
         mode: Mode,
     ) -> std::io::Result<(Self, mpsc::Receiver<()>)> {
         // The single sender has one reserved slot. A pending update covers newer state.
@@ -165,9 +202,11 @@ impl Session {
             .name("music-playback".into())
             .spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    play(&path, &worker_control, &volume, &mut updates)
+                    play(&path, &worker_control, &settings, &mut updates)
                 }))
-                .unwrap_or(Err("The audio decoder stopped unexpectedly."));
+                .unwrap_or(Err(PlaybackError::Player(
+                    "The audio decoder stopped unexpectedly.",
+                )));
                 // Playback has dropped its decoder and output before publishing completion.
                 worker_control.complete(result);
                 drop(updates);
@@ -249,7 +288,9 @@ impl Session {
             .result
             .get()
             .copied()
-            .unwrap_or(Err("The audio decoder stopped unexpectedly."))
+            .unwrap_or(Err(PlaybackError::Player(
+                "The audio decoder stopped unexpectedly.",
+            )))
     }
 }
 
@@ -261,7 +302,7 @@ fn open_track(path: &Path) -> Result<File, &'static str> {
     // Pin and inspect the file before opening it for I/O. Reopening its descriptor
     // keeps a path change from replacing the checked file with a device or FIFO.
     let entry = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, FileMode::empty())
-        .map_err(|_| "File missing or access lost. Reopen it or use Next.")?;
+        .map_err(|_| "File missing or access lost.")?;
     let metadata = fstat(&entry).map_err(|_| "Could not inspect this file.")?;
     if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
         return Err("Choose a regular audio file.");
@@ -272,20 +313,21 @@ fn open_track(path: &Path) -> Result<File, &'static str> {
         FileMode::empty(),
     )
     .map(File::from)
-    .map_err(|_| "File missing or access lost. Reopen it or use Next.")
+    .map_err(|_| "File missing or access lost.")
 }
 
 fn play(
     path: &Path,
     control: &Control,
-    volume: &AtomicU16,
+    settings: &Settings,
     updates: &mut mpsc::Sender<()>,
 ) -> PlaybackResult {
     if !control.wait_for_playback_or_seek() {
         return Ok(());
     }
 
-    let Some((mut decoder, duration)) = Decoder::open(open_track(path)?, control)? else {
+    let file = open_track(path).map_err(PlaybackError::Track)?;
+    let Some((mut decoder, duration)) = Decoder::open(file, control)? else {
         return Ok(());
     };
     control.duration_ms.store(duration, Ordering::Relaxed);
@@ -293,7 +335,8 @@ fn play(
 
     let mut output: Option<(Output, u32, usize)> = None;
     let mut samples = Vec::<i16>::new();
-    let mut frames_written = 0u64;
+    let mut tempo = Tempo::default();
+    let mut source_frames = 0u64;
     let mut position_base = 0u64;
     'playback: loop {
         let seek = {
@@ -311,7 +354,8 @@ fn play(
                 // Discard the old stream and its buffered PCM. A paused track opens
                 // a fresh stream only when playback resumes.
                 output = None;
-                frames_written = 0;
+                tempo = Tempo::default();
+                source_frames = 0;
                 position_base = actual;
             }
             control.finish_seek(actual);
@@ -337,10 +381,10 @@ fn play(
                 return if position_base > 0 {
                     Ok(())
                 } else {
-                    Err("The file contains no playable audio.")
+                    Err(PlaybackError::Track("The file contains no playable audio."))
                 };
             };
-            if sink.drain(control)? {
+            if sink.write(bytemuck::cast_slice(tempo.finish()), control)? && sink.drain(control)? {
                 return Ok(());
             }
             continue;
@@ -351,7 +395,11 @@ fn play(
             {
                 sink
             }
-            Some(_) => return Err("This file changes audio format during playback."),
+            Some(_) => {
+                return Err(PlaybackError::Track(
+                    "This file changes audio format during playback.",
+                ));
+            }
             None => {
                 let Some(sink) = Output::connect(rate, channels, control)? else {
                     continue;
@@ -362,7 +410,7 @@ fn play(
 
         // Decode and send one packet at a time. Check playback state every ~20 ms of PCM.
         for chunk in samples.chunks_mut(rate as usize / 50 * channels) {
-            let gain = volume.load(Ordering::Relaxed);
+            let gain = settings.volume.load(Ordering::Relaxed);
             if gain == 0 {
                 chunk.fill(0);
             } else if gain != UNITY_GAIN {
@@ -371,13 +419,15 @@ fn play(
                     *sample = scaled as i16;
                 }
             }
-            if !sink.write(bytemuck::cast_slice(chunk), control)? {
+            let speed = settings.speed.load(Ordering::Relaxed);
+            let pcm = tempo.process(chunk, rate, channels, speed)?;
+            if !sink.write(bytemuck::cast_slice(pcm), control)? {
                 continue 'playback;
             }
-            frames_written += (chunk.len() / channels) as u64;
+            // Seeking and MPRIS use the source timeline, independent of tempo.
+            source_frames = source_frames.saturating_add((chunk.len() / channels) as u64);
             control.elapsed_ms.store(
-                position_base
-                    .saturating_add(frames_written.saturating_mul(1_000) / u64::from(rate)),
+                position_base.saturating_add(source_frames.saturating_mul(1_000) / u64::from(rate)),
                 Ordering::Relaxed,
             );
         }
@@ -408,17 +458,18 @@ mod tests {
     fn check_workers(path: &Path, mode: Mode) {
         use std::time::{Duration, Instant};
 
-        let volume = Arc::new(AtomicU16::new(UNITY_GAIN));
-        for _ in 0..4 {
+        let settings = Arc::new(Settings::default());
+        for speed in [NORMAL_SPEED, 15, MAX_SPEED, NORMAL_SPEED] {
+            settings.speed.store(speed, Ordering::Relaxed);
             let (session, mut events) =
-                Session::start(path.to_owned(), Arc::clone(&volume), mode).unwrap();
+                Session::start(path.to_owned(), Arc::clone(&settings), mode).unwrap();
             if mode == Mode::Paused {
                 assert!(!session.is_finished());
                 session.set_mode(Mode::Stopping);
             }
             let deadline = Instant::now() + Duration::from_secs(8);
             while events.try_recv() != Err(mpsc::TryRecvError::Closed)
-                || Arc::strong_count(&volume) != 1
+                || Arc::strong_count(&settings) != 1
             {
                 assert!(Instant::now() < deadline, "playback worker did not exit");
                 thread::sleep(Duration::from_millis(5));
