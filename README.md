@@ -49,7 +49,7 @@ For a development build, open [Build Flatpak](https://github.com/secure-code-jpg
 
 ### Local build
 
-Install `flatpak`, `flatpak-builder`, the AppStream compose tool, `dbus-run-session`, and Rust/Cargo 1.101.0 or newer. For example, on Ubuntu 26.04:
+Install `flatpak`, `flatpak-builder`, the AppStream compose tool, `dbus-run-session`, and the stable Rust toolchain listed in [Cargo.toml](Cargo.toml). For example, on Ubuntu 26.04:
 
 ```sh
 sudo apt-get update
@@ -70,7 +70,7 @@ flatpak install --user ./dist/PlainMusic.flatpak
 
 The build uses the Flatpak SDK. The GitHub workflow additionally installs the generated bundle and checks both executables for unresolved shared-library dependencies before uploading it.
 
-The manifest targets KDE Platform and SDK 6.12 and uses the runtime’s Wayland, GIO and PulseAudio libraries. It pins Rust 1.101.0 for x86-64 and AArch64. The build script vendors the locked crates so Cargo can compile offline inside the build sandbox.
+The manifest targets KDE Platform and SDK 6.12 and uses the runtime’s Wayland, GIO and PulseAudio libraries. Renovate updates the Rust version and all six x86-64 and AArch64 archive checksums together from the stable release manifest. The build script vendors the locked crates so Cargo can compile offline inside the build sandbox.
 
 ## Native build
 

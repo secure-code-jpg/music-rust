@@ -13,9 +13,9 @@
   ],
   "packageRules": [
     {
-      "matchDatasources": ["rust-version"],
-      "automerge": false,
-      "prBodyNotes": ["Update the Rust archives and verify their SHA-256 values against the official Rust release manifest for both Flatpak architectures before merging."]
+      "matchDatasources": ["rust-version", "custom.rust-archive"],
+      "groupName": "Rust toolchain",
+      "minimumGroupSize": 7
     }
   ]
 }
