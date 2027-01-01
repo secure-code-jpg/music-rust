@@ -49,7 +49,7 @@ For a development build, open [Build Flatpak](https://github.com/secure-code-jpg
 
 ### Local build
 
-Install `flatpak`, `flatpak-builder`, the AppStream compose tool, `dbus-run-session`, and Rust/Cargo 1.101.0 or newer. For example, on Ubuntu 24.04:
+Install `flatpak`, `flatpak-builder`, the AppStream compose tool, `dbus-run-session`, and Rust/Cargo 1.101.0 or newer. For example, on Ubuntu 26.04:
 
 ```sh
 sudo apt-get update
