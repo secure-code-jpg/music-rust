@@ -45,7 +45,9 @@ Plain Music draws its controls on the CPU and presents them through Wayland shar
 
 Download `PlainMusic.flatpak` and `PlainMusic.flatpak.sha256` from the [latest release](https://github.com/secure-code-jpg/music-rust/releases/latest). Save them together and run `sha256sum -c PlainMusic.flatpak.sha256` before installation.
 
-For a development build, open [Build Flatpak](https://github.com/secure-code-jpg/music-rust/actions/workflows/build-flatpak.yml) and select **Run workflow**. Leave **release_tag** blank. Extract the single `PlainMusic.flatpak` file from the resulting ZIP. Maintainers can publish both release downloads by running the workflow on `main` with a new version tag such as `v2.0`.
+On Mondays, [Weekly Flatpak](.github/workflows/weekly.yml) publishes the verified `main` build and its SHA-256 checksum if the build is new. Tuesday is a retry. Cleanup runs even without a new build and removes published releases older than two calendar months, keeping the latest release and every Git tag.
+
+For a development build, open [Build Flatpak](https://github.com/secure-code-jpg/music-rust/actions/workflows/build-flatpak.yml) and select **Run workflow**. Leave **release_tag** blank. Extract the single `PlainMusic.flatpak` file from the resulting ZIP within one day. Maintainers can publish both release downloads by running the workflow on `main` with a new version tag such as `v2.0`.
 
 ### Local build
 
