@@ -2,7 +2,7 @@
 name = "plain-music"
 version = "0.2.6"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "GPL-3.0-only"
 description = "A minimal KDE Plasma music player for local audio files"
 
@@ -18,10 +18,10 @@ gio = { version = "0.22.11", default-features = false }
 glib-unix = { version = "0.22.8", default-features = false, features = ["futures"] }
 softbuffer = { version = "0.4.8", default-features = false, features = ["wayland"] }
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
-libc = "0.2.191"
+libc = "0.2.192"
 libpulse-binding = "2.30.1"
 libsonic = "0.1.1"
-rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "process"] }
 seccompiler = "0.5.0"
 symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
