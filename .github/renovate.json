@@ -1,0 +1,21 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>secure-code-jpg/rss-rust//.github/renovate.json"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["rust-version"],
+      "automerge": false,
+      "prBodyNotes": ["Update the Rust archives and verify their SHA-256 values against the official Rust release manifest for both Flatpak architectures before merging."]
+    }
+  ]
+}
